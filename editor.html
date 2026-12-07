@@ -152,6 +152,8 @@
         <ol id="scene-list" class="list"></ol>
         <p id="no-scenes" class="muted" hidden>No scenes yet. Upload a 360° photo to start.</p>
         <div id="scene-actions" class="row" style="margin-top:8px" hidden>
+          <button id="scene-replace" class="btn" type="button">Replace photo</button>
+          <input id="scene-replace-file" type="file" accept="image/jpeg,image/png" hidden />
           <button id="scene-delete" class="btn danger" type="button">Delete this scene</button>
         </div>
         <form id="scene-form" class="sub stack">
@@ -417,6 +419,35 @@
         return Promise.resolve(null);
       }
     }
+
+    const loadImage = (url) => new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('That file could not be opened as an image.'));
+      img.src = url;
+    });
+
+    $('scene-replace').addEventListener('click', () => $('scene-replace-file').click());
+    $('scene-replace-file').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file || !scene) return;
+      if (file.size > 50 * 1048576) { toast('That photo is too large to upload (the limit is 50 MB).', true); return; }
+      const target = scene;
+      const url = URL.createObjectURL(file);
+      let saved;
+      const ok = await saving('Uploading photo', async () => {
+        const thumb = await makeThumbnail(await loadImage(url));
+        saved = await store.replaceScenePhoto(target, { file, thumb });
+        // The example tour's scenes say "Placeholder for …"; that no longer applies.
+        if (/^Placeholder for /.test(target.description || '')) saved = await store.updateScene(target.id, { description: '' });
+      });
+      if (!ok) { URL.revokeObjectURL(url); return; }
+      Object.assign(scenes.find((s) => s.id === target.id), saved);
+      photoUrls.set(saved.photo_path, url);
+      if (scene?.id === target.id) selectScene(target.id);
+      toast(`Replaced the photo for "${target.title}".`);
+    });
 
     let previewUrl = null;
     let previewImage = null;

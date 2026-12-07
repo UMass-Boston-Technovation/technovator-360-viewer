@@ -55,6 +55,14 @@ this repository.
   their tours, scenes and hotspots; their photo files stay in storage until removed in the
   dashboard.
 
+## The example tour
+
+The first time an account opens My tours, it gets one example tour, **UMass Boston (example)**,
+with one scene per campus building (list in `EXAMPLE_BUILDINGS` in `app.js`). Each scene has a
+drawn placeholder photo; select a scene in the editor and click **Replace photo** to upload a
+real one. The account's metadata records `tour360_example_added`, so deleting the example
+doesn't bring it back. `?demo` shows the same tour.
+
 ## Photos
 
 Use equirectangular JPG or PNG photos, twice as wide as they are tall (the normal export from
@@ -63,7 +71,7 @@ laptops. The editor also saves a small preview of each photo for the My tours pa
 
 ## Trying it without Supabase
 
-Add `?demo` to any page (for example `index.html?demo`) to use built-in sample data without
+Add `?demo` to any page (for example `index.html?demo`) to use the example tour without
 signing in. Demo changes, including uploaded photos, are kept only until the page is reloaded.
 To run it locally, start `python3 -m http.server 8000` in this folder and open
 `http://localhost:8000/`.
