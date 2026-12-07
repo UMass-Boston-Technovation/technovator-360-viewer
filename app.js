@@ -175,6 +175,9 @@ window.App = (() => {
         await removeFiles([scene.photo_path, scene.thumb_path]);
       },
 
+      async createLink(fields) {
+        return check(await sb.from('scene_links').insert(fields).select('id').single(), 'save the scene link');
+      },
       async listLinks(tourId) {
         return check(await sb.from('scene_links').select('id,from_scene_id,to_scene_id,label,pitch,yaw').eq('tour_id', tourId), 'load the scene links');
       },
@@ -267,6 +270,12 @@ window.App = (() => {
         data.hotspots = data.hotspots.filter((h) => h.scene_id !== scene.id);
         data.links = data.links.filter((l) => l.from_scene_id !== scene.id && l.to_scene_id !== scene.id);
       },
+      async createLink(fields) {
+        await pause();
+        const row = { id: newId(), label: '', pitch: 0, yaw: 0, ...fields };
+        data.links.push(row);
+        return copy(row);
+      },
       async listLinks(tourId) { await pause(); return copy(data.links.filter((l) => l.tour_id === tourId)); },
       async listHotspots(tourId) { await pause(); return copy(data.hotspots.filter((h) => h.tour_id === tourId)); },
       async createHotspot(fields) {
@@ -297,6 +306,10 @@ window.App = (() => {
   }
 
   function demoPanorama(label, hue, width) {
+    return demoCanvas(label, hue, width).toDataURL('image/jpeg', width < 1000 ? 0.8 : 0.85);
+  }
+
+  function demoCanvas(label, hue, width) {
     const w = width, h = width / 2;
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
@@ -313,7 +326,7 @@ window.App = (() => {
     if (width < 1000) {
       g.font = `700 ${w / 22}px system-ui, sans-serif`;
       g.fillText(label, w / 2, h * 0.45);
-      return c.toDataURL('image/jpeg', 0.8);
+      return c;
     }
     g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = w / 1024;
     g.font = `600 ${w / 72}px system-ui, sans-serif`;
@@ -327,7 +340,41 @@ window.App = (() => {
     g.fillText(label, w / 2, h * 0.43);
     g.font = `${w / 85}px system-ui, sans-serif`;
     g.fillText('Demo panorama — replace with a real 360° photo', w / 2, h * 0.47);
-    return c.toDataURL('image/jpeg', 0.85);
+    return c;
+  }
+
+  const toJpeg = (canvas, quality) => new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not draw the sample photo.'))), 'image/jpeg', quality));
+
+  // Copies the sample tours (the same ones ?demo shows) into the signed-in account, uploading
+  // a drawn placeholder panorama for each scene. Returns the new tours.
+  async function addSampleTours(onProgress = () => {}) {
+    const created = [];
+    for (const t of DEMO_DATA.tours) {
+      onProgress(`Creating "${t.title}"…`);
+      const tour = await store.createTour({ title: t.title, description: t.description });
+      created.push(tour);
+      const ids = new Map();
+      const scenes = DEMO_DATA.scenes.filter((s) => s.tour_id === t.id).sort((a, b) => a.sort_order - b.sort_order);
+      for (const s of scenes) {
+        onProgress(`Uploading the photo for "${s.title}"…`);
+        const hue = Number(/^demo:(\d+):/.exec(s.photo_path)[1]);
+        const name = `${s.title.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase()}.jpg`;
+        const file = new File([await toJpeg(demoCanvas(s.title, hue, 4096), 0.85)], name, { type: 'image/jpeg' });
+        const thumb = await toJpeg(demoCanvas(s.title, hue, 640), 0.8);
+        const row = await store.createScene(tour.id, { title: s.title, sort_order: s.sort_order, file, thumb });
+        const extra = { description: s.description, latitude: s.latitude, longitude: s.longitude };
+        if (s.description || s.latitude !== null) await store.updateScene(row.id, extra);
+        ids.set(s.id, row.id);
+      }
+      for (const l of DEMO_DATA.links.filter((x) => x.tour_id === t.id)) {
+        await store.createLink({ tour_id: tour.id, from_scene_id: ids.get(l.from_scene_id), to_scene_id: ids.get(l.to_scene_id), label: l.label, pitch: l.pitch, yaw: l.yaw });
+      }
+      for (const h of DEMO_DATA.hotspots.filter((x) => x.tour_id === t.id)) {
+        await store.createHotspot({ tour_id: tour.id, scene_id: ids.get(h.scene_id), title: h.title, info_text: h.info_text, pitch: h.pitch, yaw: h.yaw });
+      }
+    }
+    return created;
   }
 
   const demoScene = (id, tour_id, sort_order, hue, title, extra = {}) => ({
@@ -338,20 +385,24 @@ window.App = (() => {
   const DEMO_DATA = {
     tours: [
       { id: 'demo-1', title: 'Campus Center & HarborWalk', description: 'From the Campus Center atrium out to the HarborWalk overlooking Dorchester Bay.', updated_at: '2026-12-01T12:00:00Z' },
-      { id: 'demo-2', title: 'Healey Library Walkthrough', description: 'A short walk from the library entrance into the reading room.', updated_at: '2026-11-20T12:00:00Z' }
+      { id: 'demo-2', title: 'Healey Library Walkthrough', description: 'A short walk from the library entrance into the reading room.', updated_at: '2026-11-20T12:00:00Z' },
+      { id: 'demo-3', title: 'Nursing Simulation Lab', description: 'A simulated hospital room used for clinical training.', updated_at: '2026-11-10T12:00:00Z' }
     ],
     scenes: [
       demoScene('demo-11', 'demo-1', 1, 215, 'Campus Center Atrium', { latitude: 42.3133, longitude: -71.0381, description: 'A tall, glass-walled atrium with a wide staircase on the left and seating areas along the windows. Doors to the outdoor terrace are ahead and to the right.' }),
       demoScene('demo-12', 'demo-1', 2, 190, 'Campus Center Terrace', { latitude: 42.3129, longitude: -71.0372, description: 'An open terrace with benches. The harbor is visible straight ahead; the atrium doors are behind you.' }),
       demoScene('demo-13', 'demo-1', 3, 30, 'HarborWalk Overlook', { latitude: 42.3122, longitude: -71.0356, description: 'A paved waterfront path with a railing along Dorchester Bay. The skyline of downtown Boston is to the north.' }),
-      demoScene('demo-21', 'demo-2', 1, 280, 'Healey Library Entrance'),
-      demoScene('demo-22', 'demo-2', 2, 320, 'Reading Room')
+      demoScene('demo-21', 'demo-2', 1, 280, 'Healey Library Entrance', { latitude: 42.3140, longitude: -71.0375, description: 'The main library entrance with a service desk to the right.' }),
+      demoScene('demo-22', 'demo-2', 2, 320, 'Reading Room', { latitude: 42.3142, longitude: -71.0372 }),
+      demoScene('demo-31', 'demo-3', 1, 150, 'Simulation Lab', { latitude: 42.3150, longitude: -71.0393, description: 'A simulated hospital room with two beds.' })
     ],
     links: [
       { id: 'demo-l1', tour_id: 'demo-1', from_scene_id: 'demo-11', to_scene_id: 'demo-12', label: 'Out to the terrace', pitch: -5, yaw: 60 },
       { id: 'demo-l2', tour_id: 'demo-1', from_scene_id: 'demo-12', to_scene_id: 'demo-11', label: 'Back inside', pitch: -5, yaw: -120 },
       { id: 'demo-l3', tour_id: 'demo-1', from_scene_id: 'demo-12', to_scene_id: 'demo-13', label: 'Walk to the HarborWalk', pitch: -5, yaw: 30 },
-      { id: 'demo-l4', tour_id: 'demo-1', from_scene_id: 'demo-13', to_scene_id: 'demo-12', label: 'Back to the terrace', pitch: -5, yaw: 180 }
+      { id: 'demo-l4', tour_id: 'demo-1', from_scene_id: 'demo-13', to_scene_id: 'demo-12', label: 'Back to the terrace', pitch: -5, yaw: 180 },
+      { id: 'demo-l5', tour_id: 'demo-2', from_scene_id: 'demo-21', to_scene_id: 'demo-22', label: 'Into the reading room', pitch: 0, yaw: 0 },
+      { id: 'demo-l6', tour_id: 'demo-2', from_scene_id: 'demo-22', to_scene_id: 'demo-21', label: 'Back to the entrance', pitch: 0, yaw: 180 }
     ],
     hotspots: [
       { id: 'demo-101', tour_id: 'demo-1', scene_id: 'demo-11', title: 'Main staircase', info_text: 'The staircase connects all four floors of the Campus Center.', pitch: 5, yaw: -90 },
@@ -361,5 +412,5 @@ window.App = (() => {
 
   const store = DEMO ? demoStore() : sb ? supabaseStore() : null;
 
-  return { DEMO, CONFIGURED, sb, store, link, safeNext, requireUser, signOut, mountAccount, describeError, params };
+  return { DEMO, CONFIGURED, sb, store, addSampleTours, link, safeNext, requireUser, signOut, mountAccount, describeError, params };
 })();

@@ -71,6 +71,8 @@
     .state { padding: 40px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 10px; line-height: 1.6; }
     .state.error { color: var(--danger); border-color: rgba(239,68,68,0.5); }
     .state a { color: #93c5fd; }
+    .samples { margin-top: 24px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
   </style>
   <script src="config.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
@@ -96,6 +98,11 @@
 
     <div id="state" class="state" role="status">Loading your tours&hellip;</div>
     <ul id="grid" class="grid" hidden></ul>
+
+    <div id="samples" class="samples" hidden>
+      <button id="add-samples" class="btn" type="button">Add sample tours</button>
+      <span id="samples-msg" class="muted" role="status">Copies the three example tours, with placeholder photos, into your account to practise with.</span>
+    </div>
   </div>
 
   <script>
@@ -193,6 +200,31 @@
       $('count').textContent = `${shown.length} of ${allTours.length} ${allTours.length === 1 ? 'tour' : 'tours'}`;
     }
 
+    async function loadTours() {
+      const tours = await App.store.listTours();
+      const urls = await App.store.photoUrls(tours.map((t) => t.thumb_path)).catch((err) => {
+        console.warn('Could not load previews', err);
+        return new Map();
+      });
+      allTours = tours.map((t) => ({ ...t, thumbUrl: urls.get(t.thumb_path) || '' }));
+    }
+
+    $('add-samples').addEventListener('click', async (e) => {
+      if (!confirm('Add the three sample tours to your account? You can delete them later in the editor.')) return;
+      const btn = e.currentTarget;
+      const msg = $('samples-msg');
+      btn.disabled = true;
+      try {
+        await App.addSampleTours((text) => { msg.textContent = text; });
+        msg.textContent = 'Sample tours added.';
+      } catch (err) {
+        console.error(err);
+        msg.textContent = `Could not add all the sample tours. ${App.describeError(err)}`;
+      }
+      btn.disabled = false;
+      try { await loadTours(); render(); } catch (err) { console.error(err); }
+    });
+
     async function main() {
       const user = await App.requireUser();
       App.mountAccount($('account'), user);
@@ -200,12 +232,7 @@
       $('search').addEventListener('input', render);
 
       try {
-        const tours = await App.store.listTours();
-        const urls = await App.store.photoUrls(tours.map((t) => t.thumb_path)).catch((err) => {
-          console.warn('Could not load previews', err);
-          return new Map();
-        });
-        allTours = tours.map((t) => ({ ...t, thumbUrl: urls.get(t.thumb_path) || '' }));
+        await loadTours();
       } catch (err) {
         console.error(err);
         const state = $('state');
@@ -214,6 +241,7 @@
         return;
       }
       render();
+      $('samples').hidden = false;
     }
 
     main();
