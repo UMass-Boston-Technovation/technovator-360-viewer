@@ -2,15 +2,221 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Virtual Tour Gallery – UMass Boston VEP</title>
+  <title>My tours – Technovator 360 Viewer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:," />
-  <!-- Hosts that serve index.html for the site root (e.g. Vercel previews) land on the gallery. -->
-  <meta http-equiv="refresh" content="0; url=gallery.html" />
-  <script>location.replace('gallery.html' + location.search + location.hash);</script>
-  <style>body { background: #111; color: #eee; font-family: system-ui, sans-serif; padding: 20px; } a { color: #93c5fd; }</style>
+  <style>
+    :root {
+      --bg: #111; --card: #181818; --border: #333; --border-strong: #444;
+      --text: #eee; --muted: #aaa; --accent: #6366f1; --accent-soft: rgba(99,102,241,0.5);
+      --danger: #fca5a5;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; min-height: 100%; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    [hidden] { display: none !important; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 16px 32px; }
+    header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    header .titles { flex: 1; min-width: 220px; }
+    h1 { margin: 0; font-size: 22px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .account { display: flex; align-items: center; gap: 10px; }
+    .badge {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+      padding: 3px 8px; border-radius: 999px; border: 1px solid currentColor; color: #93c5fd;
+    }
+
+    .toolbar {
+      display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin: 18px 0 14px;
+      background: rgba(0,0,0,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .field.grow { flex: 1; min-width: 200px; }
+    input {
+      font: inherit; font-size: 14px; border: 1px solid var(--border); background: #222; color: var(--text);
+      padding: 8px; border-radius: 6px;
+    }
+    #count { margin-left: auto; align-self: center; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; list-style: none; margin: 0; padding: 0; }
+    .tour {
+      position: relative; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+      display: flex; flex-direction: column; transition: border-color 0.15s, transform 0.15s;
+    }
+    .tour:hover, .tour:focus-within { border-color: var(--accent); transform: translateY(-2px); }
+    .thumb { aspect-ratio: 2 / 1; background: linear-gradient(135deg, #1e1b4b, #0f172a); display: block; width: 100%; object-fit: cover; }
+    .thumb.placeholder { display: grid; place-items: center; color: #6b7280; font-size: 28px; font-weight: 700; }
+    .body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .tour h2 { margin: 0; font-size: 16px; line-height: 1.3; }
+    .desc { margin: 0; font-size: 13px; color: #cbd5e1; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .meta { margin-top: auto; }
+    .actions { display: flex; gap: 8px; }
+    .actions .open { flex: 1; }
+    .btn {
+      appearance: none; border: 1px solid var(--border-strong); background: #1d1d1d; color: var(--text);
+      padding: 8px 12px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 600; font-size: 14px;
+      text-decoration: none; text-align: center; transition: background 0.15s;
+    }
+    .btn:hover { background: #262626; }
+    .btn:active { background: var(--accent-soft); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); }
+    /* The whole card opens the tour; the Edit button sits above that hit area. */
+    .tour .open::after { content: ''; position: absolute; inset: 0; }
+    .tour .edit { position: relative; z-index: 1; }
+
+    .state { padding: 40px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 10px; line-height: 1.6; }
+    .state.error { color: var(--danger); border-color: rgba(239,68,68,0.5); }
+    .state a { color: #93c5fd; }
+  </style>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+  <script src="app.js"></script>
 </head>
 <body>
-  <p>Opening the <a href="gallery.html">tour gallery</a>&hellip;</p>
+  <div class="wrap">
+    <header>
+      <div class="titles">
+        <h1>My tours</h1>
+        <div class="muted">Only you can see these tours.</div>
+      </div>
+      <a id="new-tour" class="btn primary">+ New tour</a>
+      <div id="account" class="account"></div>
+    </header>
+
+    <div id="toolbar" class="toolbar" role="search" hidden>
+      <label class="field grow">Search your tours
+        <input id="search" type="search" placeholder="Tour name or description" autocomplete="off" />
+      </label>
+      <div id="count" class="muted" aria-live="polite"></div>
+    </div>
+
+    <div id="state" class="state" role="status">Loading your tours&hellip;</div>
+    <ul id="grid" class="grid" hidden></ul>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let allTours = [];
+
+    function placeholder() {
+      const d = document.createElement('div');
+      d.className = 'thumb placeholder';
+      d.setAttribute('aria-hidden', 'true');
+      d.textContent = '360°';
+      return d;
+    }
+
+    function card(t) {
+      const li = document.createElement('li');
+      li.className = 'tour';
+
+      let thumb;
+      if (t.thumbUrl) {
+        thumb = document.createElement('img');
+        thumb.className = 'thumb';
+        thumb.src = t.thumbUrl;
+        thumb.alt = '';
+        thumb.loading = 'lazy';
+        thumb.addEventListener('error', () => thumb.replaceWith(placeholder()), { once: true });
+      } else {
+        thumb = placeholder();
+      }
+
+      const body = document.createElement('div');
+      body.className = 'body';
+
+      const h = document.createElement('h2');
+      h.textContent = t.title;
+      body.appendChild(h);
+
+      if (t.description) {
+        const p = document.createElement('p');
+        p.className = 'desc';
+        p.textContent = t.description;
+        body.appendChild(p);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'muted meta';
+      const updated = new Date(t.updated_at);
+      meta.textContent = `${t.scene_count} ${t.scene_count === 1 ? 'scene' : 'scenes'}` +
+        (isNaN(updated) ? '' : ` · updated ${updated.toLocaleDateString()}`);
+      body.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const open = document.createElement('a');
+      open.className = 'btn open';
+      open.href = App.link('viewer.html', { tour: t.id });
+      open.textContent = 'Open tour';
+      open.setAttribute('aria-label', `Open tour: ${t.title}`);
+      const edit = document.createElement('a');
+      edit.className = 'btn edit';
+      edit.href = App.link('editor.html', { tour: t.id });
+      edit.textContent = 'Edit';
+      edit.setAttribute('aria-label', `Edit tour: ${t.title}`);
+      actions.append(open, edit);
+      body.appendChild(actions);
+
+      li.append(thumb, body);
+      return li;
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase();
+      const shown = allTours.filter((t) => !q || `${t.title} ${t.description}`.toLowerCase().includes(q));
+
+      const grid = $('grid');
+      grid.replaceChildren(...shown.map(card));
+      grid.hidden = shown.length === 0;
+      $('toolbar').hidden = allTours.length === 0;
+
+      const state = $('state');
+      state.classList.remove('error');
+      if (allTours.length === 0) {
+        state.replaceChildren('You don’t have any tours yet. ');
+        const a = document.createElement('a');
+        a.href = $('new-tour').href;
+        a.textContent = 'Create your first tour';
+        state.append(a, ' and upload a 360° photo to it.');
+        state.hidden = false;
+      } else if (shown.length === 0) {
+        state.textContent = 'No tours match your search.';
+        state.hidden = false;
+      } else {
+        state.hidden = true;
+      }
+      $('count').textContent = `${shown.length} of ${allTours.length} ${allTours.length === 1 ? 'tour' : 'tours'}`;
+    }
+
+    async function main() {
+      const user = await App.requireUser();
+      App.mountAccount($('account'), user);
+      $('new-tour').href = App.link('editor.html', { new: '' });
+      $('search').addEventListener('input', render);
+
+      try {
+        const tours = await App.store.listTours();
+        const urls = await App.store.photoUrls(tours.map((t) => t.thumb_path)).catch((err) => {
+          console.warn('Could not load previews', err);
+          return new Map();
+        });
+        allTours = tours.map((t) => ({ ...t, thumbUrl: urls.get(t.thumb_path) || '' }));
+      } catch (err) {
+        console.error(err);
+        const state = $('state');
+        state.classList.add('error');
+        state.textContent = App.describeError(err);
+        return;
+      }
+      render();
+    }
+
+    main();
+  </script>
 </body>
 </html>

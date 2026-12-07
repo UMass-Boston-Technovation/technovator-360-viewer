@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Sign in – Technovator 360 Viewer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <style>
+    :root {
+      --bg: #111; --card: #181818; --border: #333; --border-strong: #444;
+      --text: #eee; --muted: #aaa; --accent: #6366f1; --accent-soft: rgba(99,102,241,0.5);
+      --danger: #fca5a5; --ok: #86efac;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; min-height: 100%; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    [hidden] { display: none !important; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    a { color: #93c5fd; }
+    main { max-width: 400px; margin: 0 auto; padding: 48px 16px; }
+    h1 { margin: 0 0 4px; font-size: 22px; }
+    .muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-top: 20px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+    .tabs .btn { flex: 1; justify-content: center; }
+    form { display: flex; flex-direction: column; gap: 12px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input {
+      font: inherit; font-size: 15px; border: 1px solid var(--border); background: #222; color: var(--text);
+      padding: 9px; border-radius: 6px;
+    }
+    .btn {
+      appearance: none; border: 1px solid var(--border-strong); background: #1d1d1d; color: var(--text);
+      padding: 9px 12px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 600; font-size: 14px;
+      display: inline-flex; align-items: center; gap: 6px; text-decoration: none; transition: background 0.15s;
+    }
+    .btn:hover { background: #262626; }
+    .btn[aria-selected="true"] { background: var(--accent-soft); border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); justify-content: center; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .link { background: none; border: none; color: #93c5fd; padding: 0; cursor: pointer; font: inherit; font-size: 13px; text-decoration: underline; align-self: flex-start; }
+    .msg { font-size: 14px; line-height: 1.5; margin: 0; }
+    .msg.error { color: var(--danger); }
+    .msg.ok { color: var(--ok); }
+    code { background: #222; padding: 1px 5px; border-radius: 4px; }
+  </style>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+  <script src="app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Technovator 360 Viewer</h1>
+    <p class="muted">Upload 360° photos and pin notes to spots in them. Your tours are private to your account.</p>
+
+    <div id="setup" class="card" hidden>
+      <p class="msg error">This site isn’t connected to Supabase yet.</p>
+      <p class="muted">Add the project URL and anon key to <code>config.js</code> (see the README).
+        Meanwhile you can <a id="demo-link" href="index.html?demo">try it with sample data</a>.</p>
+    </div>
+
+    <div id="auth" class="card" hidden>
+      <div class="tabs" role="tablist">
+        <button id="tab-in" class="btn" type="button" role="tab" aria-selected="true" aria-controls="auth-form">Sign in</button>
+        <button id="tab-up" class="btn" type="button" role="tab" aria-selected="false" aria-controls="auth-form">Create account</button>
+      </div>
+
+      <form id="auth-form" novalidate>
+        <label>Email
+          <input id="email" type="email" autocomplete="email" required />
+        </label>
+        <label id="password-row">Password
+          <input id="password" type="password" autocomplete="current-password" minlength="6" required />
+        </label>
+        <button id="submit" class="btn primary" type="submit">Sign in</button>
+        <button id="forgot" class="link" type="button">Forgot your password?</button>
+        <p id="msg" class="msg" role="status" hidden></p>
+      </form>
+    </div>
+
+    <div id="reset" class="card" hidden>
+      <form id="reset-form">
+        <p class="msg">Choose a new password for your account.</p>
+        <label>New password
+          <input id="new-password" type="password" autocomplete="new-password" minlength="6" required />
+        </label>
+        <button class="btn primary" type="submit">Save password</button>
+        <p id="reset-msg" class="msg" role="status" hidden></p>
+      </form>
+    </div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const next = App.safeNext(App.params.get('next')) || new URL('index.html', location.href).href;
+    let mode = 'in'; // 'in' | 'up' | 'forgot'
+    let recovering = false;
+
+    function say(el, text, kind) {
+      el.textContent = text;
+      el.className = `msg ${kind || ''}`;
+      el.hidden = !text;
+    }
+
+    function setMode(m) {
+      mode = m;
+      $('tab-in').setAttribute('aria-selected', String(m === 'in'));
+      $('tab-up').setAttribute('aria-selected', String(m === 'up'));
+      $('password-row').hidden = m === 'forgot';
+      $('password').required = m !== 'forgot';
+      $('password').autocomplete = m === 'up' ? 'new-password' : 'current-password';
+      $('forgot').hidden = m !== 'in';
+      $('submit').textContent = { in: 'Sign in', up: 'Create account', forgot: 'Email me a reset link' }[m];
+      say($('msg'), m === 'forgot' ? 'Enter your email and we’ll send you a link to choose a new password.' : '');
+    }
+
+    $('tab-in').addEventListener('click', () => setMode('in'));
+    $('tab-up').addEventListener('click', () => setMode('up'));
+    $('forgot').addEventListener('click', () => setMode('forgot'));
+
+    const pageUrl = (query = '') => new URL(`login.html${query}`, location.href).href;
+
+    $('auth-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = $('email').value.trim();
+      const password = $('password').value;
+      if (!email || (mode !== 'forgot' && password.length < 6)) {
+        say($('msg'), mode === 'forgot' ? 'Enter your email.' : 'Enter your email and a password of at least 6 characters.', 'error');
+        return;
+      }
+      $('submit').disabled = true;
+      say($('msg'), '');
+      try {
+        if (mode === 'in') {
+          const { error } = await App.sb.auth.signInWithPassword({ email, password });
+          if (error) throw error;
+          location.replace(next);
+        } else if (mode === 'up') {
+          const { data, error } = await App.sb.auth.signUp({ email, password, options: { emailRedirectTo: pageUrl() } });
+          if (error) throw error;
+          if (data.session) location.replace(next);
+          else say($('msg'), `Check ${email} for a link to confirm your account, then sign in here.`, 'ok');
+        } else {
+          const { error } = await App.sb.auth.resetPasswordForEmail(email, { redirectTo: pageUrl('?reset') });
+          if (error) throw error;
+          say($('msg'), `If ${email} has an account, a reset link is on its way.`, 'ok');
+        }
+      } catch (err) {
+        console.error(err);
+        say($('msg'), /invalid login credentials/i.test(err.message)
+          ? 'That email and password don’t match an account.'
+          : /email not confirmed/i.test(err.message)
+            ? 'Confirm your email first: open the link we sent you, then sign in.'
+            : err.message, 'error');
+      } finally {
+        $('submit').disabled = false;
+      }
+    });
+
+    $('reset-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const password = $('new-password').value;
+      if (password.length < 6) { say($('reset-msg'), 'Use at least 6 characters.', 'error'); return; }
+      const { error } = await App.sb.auth.updateUser({ password });
+      if (error) { say($('reset-msg'), error.message, 'error'); return; }
+      location.replace(next);
+    });
+
+    async function main() {
+      if (App.DEMO) { location.replace(App.link('index.html')); return; }
+      if (!App.sb) {
+        $('setup').hidden = false;
+        if (App.CONFIGURED) {
+          say($('setup').querySelector('.msg'), 'Could not load the sign-in library. Check your connection and reload the page.', 'error');
+        }
+        return;
+      }
+
+      // Links from emails (confirm sign-up, reset password) land here with a token in the URL.
+      // The reset email links to login.html?reset, so a session plus ?reset means "choose a new password".
+      const showReset = () => {
+        recovering = true;
+        $('auth').hidden = true;
+        $('reset').hidden = false;
+        $('new-password').focus();
+      };
+      App.sb.auth.onAuthStateChange((event) => { if (event === 'PASSWORD_RECOVERY') showReset(); });
+
+      const { data: { session } } = await App.sb.auth.getSession();
+      if (recovering) return;
+      if (session && App.params.has('reset')) { showReset(); return; }
+      if (session) { location.replace(next); return; }
+
+      const hashError = new URLSearchParams(location.hash.slice(1)).get('error_description');
+      $('auth').hidden = false;
+      setMode('in');
+      if (hashError) say($('msg'), `${hashError}. Try again.`, 'error');
+      $('email').focus();
+    }
+
+    main();
+  </script>
+</body>
+</html>

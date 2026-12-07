@@ -2,13 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Virtual Tour – UMass Boston VEP</title>
+  <title>Tour – Technovator 360 Viewer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+  <script src="app.js"></script>
   <style>
     :root {
       --bg: #111; --panel: rgba(0,0,0,0.55); --card: #181818; --border: #333; --border-strong: #444;
@@ -40,8 +43,9 @@
       font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
       padding: 3px 8px; border-radius: 999px; border: 1px solid currentColor;
     }
-    .badge.demo { color: #93c5fd; }
-    .badge.draft { color: var(--warn); }
+    .badge { color: #93c5fd; }
+    .account { display: flex; align-items: center; gap: 10px; }
+    [hidden] { display: none !important; }
     .muted { color: var(--muted); font-size: 13px; }
 
     /* Top bar */
@@ -118,14 +122,13 @@
   <a class="skip-link btn" href="#scene-panel">Skip to scene controls</a>
 
   <header class="topbar">
-    <a id="back-link" class="btn" href="gallery.html" target="_top">&larr; All tours</a>
+    <a id="back-link" class="btn" href="index.html">&larr; My tours</a>
     <div class="tour-heading">
       <h1 id="tour-title">Loading tour&hellip;</h1>
       <div id="tour-meta" class="muted"></div>
     </div>
-    <a id="edit-link" class="btn" target="_top" hidden>Edit tour</a>
-    <span id="draft-badge" class="badge draft" hidden>Draft</span>
-    <span id="demo-badge" class="badge demo" hidden title="Not connected to SharePoint – showing sample data">Demo data</span>
+    <a id="edit-link" class="btn" hidden>Edit tour</a>
+    <div id="account" class="account"></div>
   </header>
 
   <main class="layout">
@@ -138,7 +141,7 @@
     <aside id="scene-panel" class="side" tabindex="-1" aria-label="Scene controls">
       <section class="card" aria-labelledby="scene-title">
         <h2 id="scene-title" class="scene-title">&nbsp;</h2>
-        <div class="row" style="margin-top:10px">
+        <div id="desc-row" class="row" style="margin-top:10px">
           <button id="desc-btn" class="btn" aria-expanded="false" aria-controls="desc-panel">Scene description</button>
         </div>
         <div id="desc-panel" hidden></div>
@@ -151,12 +154,12 @@
         <div id="info-panel" hidden><h3 id="info-title"></h3><p id="info-text"></p></div>
       </section>
 
-      <section class="card" aria-labelledby="exits-heading">
+      <section id="exits-card" class="card" aria-labelledby="exits-heading">
         <h2 id="exits-heading">Go to</h2>
         <div id="exits" class="stack"></div>
       </section>
 
-      <section class="card" aria-labelledby="map-heading">
+      <section id="map-card" class="card" aria-labelledby="map-heading" hidden>
         <h2 id="map-heading">Map</h2>
         <div id="map" role="region" aria-label="Map of tour scenes. Tab to a numbered pin and press Enter to jump to it."></div>
       </section>
@@ -171,105 +174,27 @@
   <div id="announcer" class="sr-only" aria-live="polite"></div>
 
   <script>
-    // ── Configuration (see Setup Guide, Part 5) ──────────────────────────────
-    const CFG = {
-      siteUrl:       'https://umassboston.sharepoint.com/sites/virtual-experience',
-      toursListName: 'VirtualTours',
-      scenesListName:'TourScenes',
-      connsListName: 'SceneConnections',
-      hotspotsListName: 'SceneHotspots',
-      photosLibrary: '360Photos',
-      defaultLat:    42.3131,   // UMass Boston approximate center
-      defaultLng:   -71.0373
-    };
-
-    // ?demo forces sample data; it is also used automatically when this page is
-    // not served from the SharePoint host (e.g. local preview).
-    // ?debug shows the pitch/yaw of any click, for tuning HotspotPitch/HotspotYaw.
-    const params = new URLSearchParams(location.search);
-    const DEMO = params.has('demo') || location.hostname !== new URL(CFG.siteUrl).hostname;
-    const DEBUG = params.has('debug');
+    // Map pins use each scene's latitude/longitude; the map is hidden when no scene has one.
+    const DEFAULT_CENTER = [42.3131, -71.0373]; // UMass Boston
+    // ?debug shows the pitch/yaw of any click, for placing scene links by hand.
+    const DEBUG = App.params.has('debug');
 
     const $ = (id) => document.getElementById(id);
 
-    // ── SharePoint REST ──────────────────────────────────────────────────────
-    class SPError extends Error {
-      constructor(status, message) { super(message); this.status = status; }
-    }
-
-    async function spItems(listName, query) {
-      const list = listName.replace(/'/g, "''");
-      let url = `${CFG.siteUrl}/_api/web/lists/getbytitle('${list}')/items?${new URLSearchParams(query)}`;
-      const rows = [];
-      while (url) {
-        const res = await fetch(url, {
-          credentials: 'include',
-          headers: { Accept: 'application/json;odata=nometadata' }
-        });
-        if (!res.ok) {
-          throw new SPError(res.status, `SharePoint returned ${res.status} while reading "${listName}".`);
-        }
-        const data = await res.json();
-        rows.push(...data.value);
-        url = data['odata.nextLink'];
-      }
-      return rows;
-    }
-
     async function fetchTour(tourId) {
-      if (DEMO) return demoTour(tourId);
-      const [tours, scenes, conns, hotspots] = await Promise.all([
-        spItems(CFG.toursListName, {
-          $select: 'Id,Title,Description0,Department,IsPublished',
-          $filter: `Id eq ${tourId}`
-        }),
-        spItems(CFG.scenesListName, {
-          $select: 'Id,Title,PhotoUrl,Latitude,Longitude,AccessibilityDesc,AudioUrl,SortOrder',
-          $filter: `TourID eq ${tourId}`,
-          $orderby: 'SortOrder,Id',
-          $top: '500'
-        }),
-        spItems(CFG.connsListName, {
-          $select: 'Id,FromSceneID,ToSceneID,HotspotText,HotspotPitch,HotspotYaw',
-          $filter: `TourID eq ${tourId}`,
-          $top: '1000'
-        }),
-        // Info hotspots are optional: sites set up before the editor existed have no such list.
-        spItems(CFG.hotspotsListName, {
-          $select: 'Id,SceneID,Title,InfoText,HotspotPitch,HotspotYaw',
-          $filter: `TourID eq ${tourId}`,
-          $top: '2000'
-        }).catch((err) => { if (err.status === 404) return []; throw err; })
+      const tour = await App.store.getTour(tourId);
+      if (!tour) return { tour: null };
+      const [scenes, links, hotspots] = await Promise.all([
+        App.store.listScenes(tourId),
+        App.store.listLinks(tourId),
+        App.store.listHotspots(tourId)
       ]);
-      return { tour: tours[0], scenes, conns, hotspots };
+      const urls = await App.store.photoUrls(scenes.map((s) => s.photo_path));
+      return { tour, scenes: scenes.map((s) => ({ ...s, photoUrl: urls.get(s.photo_path) || '' })), links, hotspots };
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
-    function getTourId() {
-      const find = (search) => {
-        for (const [k, v] of new URLSearchParams(search)) if (k.toLowerCase() === 'tourid') return v;
-        return null;
-      };
-      // When embedded on the "View Tour" SharePoint page the iframe URL is fixed,
-      // so fall back to the host page's query string (same origin, so readable).
-      let raw = find(location.search);
-      if (!raw) { try { raw = find(window.top.location.search); } catch { /* cross-origin parent */ } }
-      const n = Number(raw);
-      return Number.isInteger(n) && n > 0 ? n : null;
-    }
-
     const num = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v)) ? null : Number(v));
-
-    function resolvePhotoUrl(raw) {
-      if (!raw) return '';
-      raw = raw.trim();
-      if (raw.startsWith('data:')) return raw;
-      if (!raw.includes('/')) return `${CFG.siteUrl}/${CFG.photosLibrary}/${encodeURIComponent(raw)}`;
-      return new URL(raw, CFG.siteUrl).href;
-    }
-
-    // Sharing links (…/:i:/r/… or ?e=…) return an HTML page, not the image.
-    const looksLikeSharingLink = (url) => /\/:[a-z]:\//i.test(url) || /[?&]e=/.test(url);
 
     function showStatus(message, isError = false) {
       const el = $('status');
@@ -281,40 +206,40 @@
     const announce = (msg) => { $('announcer').textContent = msg; };
 
     // ── Build tour model ─────────────────────────────────────────────────────
-    function buildModel({ tour, scenes, conns, hotspots = [] }) {
+    function buildModel({ tour, scenes, links, hotspots }) {
       const model = scenes.map((s, i) => ({
-        id: 's' + s.Id,
+        id: 's' + s.id,
         index: i,
-        title: s.Title || `Scene ${i + 1}`,
-        photo: resolvePhotoUrl(s.PhotoUrl),
-        lat: num(s.Latitude),
-        lng: num(s.Longitude),
-        desc: (s.AccessibilityDesc || '').trim(),
-        audio: (s.AudioUrl || '').trim(),
+        title: s.title || `Scene ${i + 1}`,
+        photo: s.photoUrl,
+        lat: num(s.latitude),
+        lng: num(s.longitude),
+        desc: (s.description || '').trim(),
+        audio: (s.audio_url || '').trim(),
         exits: [],
         info: []
       }));
       const byId = Object.fromEntries(model.map((s) => [s.id, s]));
-      for (const c of conns) {
-        const from = byId['s' + c.FromSceneID];
-        const to = byId['s' + c.ToSceneID];
+      for (const c of links) {
+        const from = byId['s' + c.from_scene_id];
+        const to = byId['s' + c.to_scene_id];
         if (!from || !to || from === to) continue;
         from.exits.push({
           to: to.id,
-          text: (c.HotspotText || '').trim() || `Go to ${to.title}`,
-          pitch: num(c.HotspotPitch) ?? 0,
-          yaw: num(c.HotspotYaw) ?? 0
+          text: (c.label || '').trim() || `Go to ${to.title}`,
+          pitch: num(c.pitch) ?? 0,
+          yaw: num(c.yaw) ?? 0
         });
       }
       for (const h of hotspots) {
-        const s = byId['s' + h.SceneID];
+        const s = byId['s' + h.scene_id];
         if (!s) continue;
         s.info.push({
-          id: 'i' + h.Id,
-          title: (h.Title || '').trim() || 'Point of interest',
-          text: (h.InfoText || '').trim(),
-          pitch: num(h.HotspotPitch) ?? 0,
-          yaw: num(h.HotspotYaw) ?? 0
+          id: 'i' + h.id,
+          title: (h.title || '').trim() || 'Point of interest',
+          text: (h.info_text || '').trim(),
+          pitch: num(h.pitch) ?? 0,
+          yaw: num(h.yaw) ?? 0
         });
       }
       return { tour, scenes: model, byId };
@@ -405,10 +330,7 @@
       viewer.on('load', hideStatus);
       viewer.on('error', () => {
         const s = model.byId[viewer.getScene()];
-        let msg = `The 360° photo for "${s.title}" could not be loaded.`;
-        if (looksLikeSharingLink(s.photo)) msg += ' Its PhotoUrl looks like a sharing link — use the direct file URL instead (Setup Guide, Appendix A).';
-        else msg += ' Check that PhotoUrl in TourScenes points to the direct file URL and that the image is equirectangular JPEG/PNG.';
-        showStatus(msg, true);
+        showStatus(`The 360° photo for "${s.title}" could not be loaded. If this page has been open for a few hours, reload it; otherwise check that the photo is an equirectangular JPG or PNG.`, true);
       });
 
       const pano = $('pano');
@@ -418,7 +340,7 @@
         pano.addEventListener('mouseup', (e) => {
           const [pitch, yaw] = viewer.mouseEventToCoords(e);
           const out = $('debug-readout');
-          out.textContent = `HotspotPitch ${pitch.toFixed(1)} · HotspotYaw ${yaw.toFixed(1)}`;
+          out.textContent = `pitch ${pitch.toFixed(1)} · yaw ${yaw.toFixed(1)}`;
           out.hidden = false;
         });
       }
@@ -432,7 +354,9 @@
       hideStatus(); // Pannellum shows its own loading indicator; clear any previous error
 
       $('scene-title').textContent = `${s.index + 1}. ${s.title}`;
-      $('desc-panel').textContent = s.desc || 'No description has been provided for this scene yet.';
+      $('desc-panel').textContent = s.desc;
+      $('desc-row').hidden = !s.desc;
+      if (!s.desc) { $('desc-btn').setAttribute('aria-expanded', 'false'); $('desc-panel').hidden = true; }
 
       const audio = $('scene-audio');
       audio.pause();
@@ -451,13 +375,7 @@
 
       const exits = $('exits');
       exits.replaceChildren();
-      if (!s.exits.length) {
-        const p = document.createElement('p');
-        p.className = 'muted';
-        p.style.margin = '0';
-        p.textContent = 'No connections from this scene.';
-        exits.appendChild(p);
-      }
+      $('exits-card').hidden = !s.exits.length;
       for (const e of s.exits) {
         const b = document.createElement('button');
         b.className = 'btn';
@@ -473,11 +391,11 @@
       for (const [id, m] of Object.entries(markers)) {
         m.getElement()?.classList.toggle('active', id === sceneId);
       }
-      if (markers[sceneId]) map.panTo(markers[sceneId].getLatLng());
+      if (markers[sceneId] && map) map.panTo(markers[sceneId].getLatLng());
 
       const n = s.exits.length, k = s.info.length;
-      announce(`Now viewing scene ${s.index + 1} of ${model.scenes.length}: ${s.title}. ${n} ${n === 1 ? 'connection' : 'connections'}` +
-        (k ? ` and ${k} ${k === 1 ? 'point' : 'points'} of interest` : '') + ' available.');
+      const parts = [n && `${n} ${n === 1 ? 'connection' : 'connections'}`, k && `${k} ${k === 1 ? 'point' : 'points'} of interest`].filter(Boolean);
+      announce(`Now viewing scene ${s.index + 1} of ${model.scenes.length}: ${s.title}.` + (parts.length ? ` ${parts.join(' and ')} available.` : ''));
     }
 
     function initSceneList() {
@@ -498,15 +416,16 @@
     }
 
     function initMap() {
-      map = L.map('map', { scrollWheelZoom: false }).setView([CFG.defaultLat, CFG.defaultLng], 16);
+      const located = model.scenes.filter((s) => s.lat !== null && s.lng !== null);
+      if (!located.length || !window.L) return; // no locations set: keep the map card hidden
+      $('map-card').hidden = false;
+      map = L.map('map', { scrollWheelZoom: false }).setView(DEFAULT_CENTER, 16);
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
       }).addTo(map);
 
-      const points = [];
-      for (const s of model.scenes) {
-        if (s.lat === null || s.lng === null) continue;
+      for (const s of located) {
         const m = L.marker([s.lat, s.lng], {
           icon: L.divIcon({ className: 'vep-pin', html: `<span>${s.index + 1}</span>`, iconSize: [28, 28], iconAnchor: [14, 14] }),
           title: s.title,
@@ -515,21 +434,22 @@
         m.on('click', () => goTo(s.id));
         m.getElement()?.setAttribute('aria-label', `Scene ${s.index + 1}: ${s.title}`);
         markers[s.id] = m;
-        points.push([s.lat, s.lng]);
       }
+      const points = located.map((s) => [s.lat, s.lng]);
       if (points.length > 1) map.fitBounds(points, { padding: [24, 24], maxZoom: 18 });
-      else if (points.length === 1) map.setView(points[0], 17);
-      else $('map-heading').textContent = 'Map (no scene locations set)';
+      else map.setView(points[0], 17);
     }
 
     // ── Startup ──────────────────────────────────────────────────────────────
     async function main() {
-      if (DEMO) $('demo-badge').hidden = false;
+      const user = await App.requireUser();
+      App.mountAccount($('account'), user);
+      $('back-link').href = App.link('index.html');
 
-      const tourId = getTourId();
+      const tourId = App.params.get('tour');
       if (!tourId) {
         $('tour-title').textContent = 'No tour selected';
-        showStatus('Open a tour from the Tour Gallery, or add ?tourId=<ID> to this page’s address.');
+        showStatus('Open a tour from My tours.');
         return;
       }
 
@@ -537,36 +457,28 @@
       try {
         data = await fetchTour(tourId);
       } catch (err) {
-        $('tour-title').textContent = 'Tour unavailable';
-        const auth = err.status === 401 || err.status === 403;
-        showStatus(auth
-          ? 'You don’t have access to this tour. Make sure you are signed in to your UMass Boston Microsoft 365 account in this browser.'
-          : `Could not load the tour. ${err.message}`, true);
         console.error(err);
+        $('tour-title').textContent = 'Tour unavailable';
+        showStatus(App.describeError(err), true);
         return;
       }
 
       if (!data.tour) {
         $('tour-title').textContent = 'Tour not found';
-        showStatus(`Tour ${tourId} does not exist, or you do not have access to it.`, true);
+        showStatus('This tour doesn’t exist, or it belongs to a different account.', true);
         return;
       }
 
       model = buildModel(data);
       const t = model.tour;
-      $('tour-title').textContent = t.Title || `Tour ${tourId}`;
-      document.title = `${t.Title || 'Virtual Tour'} – UMass Boston VEP`;
-      $('tour-meta').textContent = [t.Department, t.Description0].filter(Boolean).join(' · ');
-      $('draft-badge').hidden = !!t.IsPublished;
-      const edit = new URL('editor.html', location.href);
-      edit.search = '';
-      edit.searchParams.set('tourId', tourId);
-      if (params.has('demo')) edit.searchParams.set('demo', '');
-      $('edit-link').href = edit.href;
+      $('tour-title').textContent = t.title;
+      document.title = `${t.title} – Technovator 360 Viewer`;
+      $('tour-meta').textContent = t.description || '';
+      $('edit-link').href = App.link('editor.html', { tour: t.id });
       $('edit-link').hidden = false;
 
       if (!model.scenes.length) {
-        showStatus('This tour has no scenes yet. Add scenes in the VEP Upload Form.');
+        showStatus('This tour has no scenes yet. Use “Edit tour” to upload a 360° photo.');
         return;
       }
 
@@ -580,77 +492,6 @@
       e.currentTarget.setAttribute('aria-expanded', String(open));
       $('desc-panel').hidden = !open;
     });
-
-    // ── Demo data (only used off-SharePoint or with ?demo) ───────────────────
-    // Keep in sync with DEMO_DATA in editor.html.
-    function demoPanorama(label, hue, width = 2048) {
-      const w = width, h = width / 2;
-      const c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      const g = c.getContext('2d');
-      const sky = g.createLinearGradient(0, 0, 0, h / 2);
-      sky.addColorStop(0, `hsl(${hue} 60% 22%)`);
-      sky.addColorStop(1, `hsl(${hue} 55% 68%)`);
-      g.fillStyle = sky; g.fillRect(0, 0, w, h / 2);
-      const ground = g.createLinearGradient(0, h / 2, 0, h);
-      ground.addColorStop(0, `hsl(${hue + 40} 25% 34%)`);
-      ground.addColorStop(1, `hsl(${hue + 40} 20% 10%)`);
-      g.fillStyle = ground; g.fillRect(0, h / 2, w, h / 2);
-      g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = w / 1024;
-      g.fillStyle = '#fff'; g.textAlign = 'center';
-      g.font = `600 ${w / 72}px system-ui, sans-serif`;
-      for (let yaw = -180; yaw < 180; yaw += 30) {
-        const x = ((yaw + 180) / 360) * w;
-        g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
-        g.fillText(`${yaw}°`, x + (yaw === -180 ? w / 64 : 0), h * 0.55);
-      }
-      g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
-      g.font = `700 ${w / 32}px system-ui, sans-serif`;
-      g.fillText(label, w / 2, h * 0.43);
-      g.font = `${w / 85}px system-ui, sans-serif`;
-      g.fillText('Demo panorama — replace with a real 360° photo', w / 2, h * 0.47);
-      return c.toDataURL('image/jpeg', 0.85);
-    }
-
-    const DEMO_DATA = {
-      tours: [
-        { Id: 1, Title: 'Campus Center & HarborWalk', Description0: 'From the Campus Center atrium out to the HarborWalk overlooking Dorchester Bay.', Department: 'Environmental Science', IsPublished: true, Author: { Title: 'Demo Student' } },
-        { Id: 2, Title: 'Healey Library Walkthrough', Description0: 'A short walk from the library entrance into the reading room.', Department: 'History', IsPublished: true, Author: { Title: 'Demo Student' } },
-        { Id: 3, Title: 'Nursing Simulation Lab', Description0: 'Unpublished draft — hidden from the gallery.', Department: 'Nursing', IsPublished: false, Author: { Title: 'Demo Student' } }
-      ],
-      scenes: [
-        { Id: 11, TourID: 1, SortOrder: 1, hue: 215, Title: 'Campus Center Atrium', Latitude: 42.3133, Longitude: -71.0381, AccessibilityDesc: 'A tall, glass-walled atrium with a wide staircase on the left and seating areas along the windows. Doors to the outdoor terrace are ahead and to the right.' },
-        { Id: 12, TourID: 1, SortOrder: 2, hue: 190, Title: 'Campus Center Terrace', Latitude: 42.3129, Longitude: -71.0372, AccessibilityDesc: 'An open terrace with benches. The harbor is visible straight ahead; the atrium doors are behind you.' },
-        { Id: 13, TourID: 1, SortOrder: 3, hue: 30, Title: 'HarborWalk Overlook', Latitude: 42.3122, Longitude: -71.0356, AccessibilityDesc: 'A paved waterfront path with a railing along Dorchester Bay. The skyline of downtown Boston is to the north.' },
-        { Id: 21, TourID: 2, SortOrder: 1, hue: 280, Title: 'Healey Library Entrance', Latitude: 42.3140, Longitude: -71.0375, AccessibilityDesc: 'The main library entrance with a service desk to the right.' },
-        { Id: 22, TourID: 2, SortOrder: 2, hue: 320, Title: 'Reading Room', Latitude: 42.3142, Longitude: -71.0372, AccessibilityDesc: '' },
-        { Id: 31, TourID: 3, SortOrder: 1, hue: 150, Title: 'Simulation Lab', Latitude: 42.3150, Longitude: -71.0393, AccessibilityDesc: 'A simulated hospital room with two beds.' }
-      ],
-      conns: [
-        { TourID: 1, FromSceneID: 11, ToSceneID: 12, HotspotText: 'Out to the terrace', HotspotPitch: -5, HotspotYaw: 60 },
-        { TourID: 1, FromSceneID: 12, ToSceneID: 11, HotspotText: 'Back inside', HotspotPitch: -5, HotspotYaw: -120 },
-        { TourID: 1, FromSceneID: 12, ToSceneID: 13, HotspotText: 'Walk to the HarborWalk', HotspotPitch: -5, HotspotYaw: 30 },
-        { TourID: 1, FromSceneID: 13, ToSceneID: 12, HotspotText: 'Back to the terrace', HotspotPitch: -5, HotspotYaw: 180 },
-        { TourID: 2, FromSceneID: 21, ToSceneID: 22, HotspotText: 'Into the reading room', HotspotPitch: 0, HotspotYaw: 0 },
-        { TourID: 2, FromSceneID: 22, ToSceneID: 21, HotspotText: 'Back to the entrance', HotspotPitch: 0, HotspotYaw: 180 }
-      ],
-      hotspots: [
-        { Id: 101, TourID: 1, SceneID: 11, Title: 'Main staircase', InfoText: 'The staircase connects all four floors of the Campus Center.', HotspotPitch: 5, HotspotYaw: -90 },
-        { Id: 102, TourID: 1, SceneID: 13, Title: 'Dorchester Bay', InfoText: 'The HarborWalk runs along the edge of Dorchester Bay, part of Boston Harbor.', HotspotPitch: 0, HotspotYaw: 0 }
-      ]
-    };
-
-    function demoTour(tourId) {
-      return {
-        tour: DEMO_DATA.tours.find((t) => t.Id === tourId),
-        scenes: DEMO_DATA.scenes
-          .filter((s) => s.TourID === tourId)
-          .sort((a, b) => a.SortOrder - b.SortOrder)
-          .map((s) => ({ ...s, PhotoUrl: demoPanorama(s.Title, s.hue) })),
-        conns: DEMO_DATA.conns.filter((c) => c.TourID === tourId),
-        hotspots: DEMO_DATA.hotspots.filter((h) => h.TourID === tourId)
-      };
-    }
 
     main();
   </script>
