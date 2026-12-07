@@ -2,11 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Tour Editor – UMass Boston VEP</title>
+  <title>Tour editor – Technovator 360 Viewer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css" />
   <script src="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.js"></script>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+  <script src="app.js"></script>
   <style>
     :root {
       --bg: #111; --panel: rgba(0,0,0,0.55); --card: #181818; --border: #333; --border-strong: #444;
@@ -41,6 +44,7 @@
       padding: 3px 8px; border-radius: 999px; border: 1px solid currentColor; color: #93c5fd;
     }
     .muted { color: var(--muted); font-size: 13px; }
+    .account { display: flex; align-items: center; gap: 10px; }
 
     .topbar {
       display: flex; align-items: center; gap: 12px; padding: 10px 14px;
@@ -105,10 +109,10 @@
 </head>
 <body>
   <header class="topbar">
-    <a id="back-link" class="btn" href="gallery.html" target="_top">&larr; All tours</a>
+    <a id="back-link" class="btn" href="index.html">&larr; My tours</a>
     <h1>Tour editor</h1>
-    <a id="preview-link" class="btn" target="_top" hidden>Open in viewer</a>
-    <span id="demo-badge" class="badge" hidden title="Not connected to SharePoint – changes are kept only until you reload">Demo data</span>
+    <a id="preview-link" class="btn" hidden>Open in viewer</a>
+    <div id="account" class="account"></div>
   </header>
 
   <main class="layout">
@@ -127,21 +131,18 @@
           <label class="field">Tour to edit
             <select id="tour-select"></select>
           </label>
-          <label class="check" id="published-row" hidden>
-            <input id="published" type="checkbox" /> Published (shown in the gallery)
-          </label>
         </div>
         <form id="tour-form" class="sub stack" hidden>
           <label class="field">Tour name
             <input id="tour-title" type="text" required maxlength="255" />
           </label>
-          <label class="field">Department
-            <select id="tour-dept"></select>
-          </label>
           <label class="field">Description
-            <textarea id="tour-desc" rows="3"></textarea>
+            <textarea id="tour-desc" rows="3" maxlength="5000"></textarea>
           </label>
-          <div class="row"><button class="btn primary" type="submit">Create tour</button></div>
+          <div class="row">
+            <button id="tour-submit" class="btn primary" type="submit">Create tour</button>
+            <button id="tour-delete" class="btn danger" type="button" hidden>Delete tour</button>
+          </div>
         </form>
       </section>
 
@@ -150,6 +151,9 @@
         <h2 id="scenes-heading">Scenes</h2>
         <ol id="scene-list" class="list"></ol>
         <p id="no-scenes" class="muted" hidden>No scenes yet. Upload a 360° photo to start.</p>
+        <div id="scene-actions" class="row" style="margin-top:8px" hidden>
+          <button id="scene-delete" class="btn danger" type="button">Delete this scene</button>
+        </div>
         <form id="scene-form" class="sub stack">
           <label class="field">New scene name
             <input id="scene-title" type="text" required maxlength="255" />
@@ -193,135 +197,17 @@
   <div id="announcer" class="sr-only" aria-live="polite"></div>
 
   <script>
-    // ── Configuration (keep in sync with viewer.html and gallery.html) ──────
-    const CFG = {
-      siteUrl:         'https://umassboston.sharepoint.com/sites/virtual-experience',
-      toursListName:   'VirtualTours',
-      scenesListName:  'TourScenes',
-      hotspotsListName:'SceneHotspots',
-      photosLibrary:   '360Photos'
-    };
-
-    const DEPARTMENTS = ['Architecture', 'Biology', 'Environmental Science', 'History', 'Nursing', 'Other'];
-
-    // Same rule as the viewer: sample data (kept in memory only) off SharePoint or with ?demo.
-    const params = new URLSearchParams(location.search);
-    const DEMO = params.has('demo') || location.hostname !== new URL(CFG.siteUrl).hostname;
-
     const $ = (id) => document.getElementById(id);
-    const JSON_TYPE = 'application/json;odata=nometadata';
-
-    // ── SharePoint REST ──────────────────────────────────────────────────────
-    class SPError extends Error {
-      constructor(status, message) { super(message); this.status = status; }
-    }
-
-    const listUrl = (listName) => `${CFG.siteUrl}/_api/web/lists/getbytitle('${listName.replace(/'/g, "''")}')/items`;
-
-    async function spItems(listName, query) {
-      let url = `${listUrl(listName)}?${new URLSearchParams(query)}`;
-      const rows = [];
-      while (url) {
-        const res = await fetch(url, { credentials: 'include', headers: { Accept: JSON_TYPE } });
-        if (!res.ok) {
-          throw new SPError(res.status, `SharePoint returned ${res.status} while reading "${listName}".`);
-        }
-        const data = await res.json();
-        rows.push(...data.value);
-        url = data['odata.nextLink'];
-      }
-      return rows;
-    }
-
-    // Every write needs a request digest; SharePoint issues one per session for ~30 minutes.
-    let digest = null;
-    async function requestDigest() {
-      if (digest && digest.expires > Date.now()) return digest.value;
-      const res = await fetch(`${CFG.siteUrl}/_api/contextinfo`, {
-        method: 'POST', credentials: 'include', headers: { Accept: JSON_TYPE }
-      });
-      if (!res.ok) throw new SPError(res.status, `SharePoint returned ${res.status} while preparing to save.`);
-      const data = await res.json();
-      digest = { value: data.FormDigestValue, expires: Date.now() + (data.FormDigestTimeoutSeconds - 60) * 1000 };
-      return digest.value;
-    }
-
-    async function spWrite(url, body, headers, what) {
-      const res = await fetch(url, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { Accept: JSON_TYPE, 'X-RequestDigest': await requestDigest(), ...headers },
-        body
-      });
-      if (!res.ok) throw new SPError(res.status, `SharePoint returned ${res.status} while ${what}.`);
-      const text = await res.text(); // MERGE and DELETE reply with an empty body
-      return text ? JSON.parse(text) : null;
-    }
-
-    const spStore = {
-      list: (listName, query) => spItems(listName, query),
-      create: (listName, fields) =>
-        spWrite(listUrl(listName), JSON.stringify(fields), { 'Content-Type': JSON_TYPE }, `saving to "${listName}"`),
-      update: (listName, id, fields) =>
-        spWrite(`${listUrl(listName)}(${id})`, JSON.stringify(fields),
-          { 'Content-Type': JSON_TYPE, 'IF-MATCH': '*', 'X-HTTP-Method': 'MERGE' }, `updating "${listName}"`),
-      remove: (listName, id) =>
-        spWrite(`${listUrl(listName)}(${id})`, undefined,
-          { 'IF-MATCH': '*', 'X-HTTP-Method': 'DELETE' }, `deleting from "${listName}"`),
-      // Uploads into the photos library and returns the value to store in TourScenes.PhotoUrl.
-      async upload(file) {
-        const safe = file.name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+/, '') || 'photo.jpg';
-        const name = `${Date.now()}-${safe}`;
-        const folder = `${new URL(CFG.siteUrl).pathname}/${CFG.photosLibrary}`.replace(/'/g, "''");
-        const url = `${CFG.siteUrl}/_api/web/GetFolderByServerRelativeUrl('${folder}')/Files/add(url='${name}',overwrite=false)`;
-        const f = await spWrite(url, file, {}, 'uploading the photo');
-        return f.ServerRelativeUrl;
-      }
-    };
-
-    // ── Demo store: same interface, kept in memory ───────────────────────────
-    function demoStore() {
-      const data = {
-        [CFG.toursListName]: DEMO_DATA.tours.map((t) => ({ ...t })),
-        [CFG.scenesListName]: DEMO_DATA.scenes.map(({ hue, ...s }) => ({ ...s, PhotoUrl: demoPanorama(s.Title, hue) })),
-        [CFG.hotspotsListName]: DEMO_DATA.hotspots.map((h) => ({ ...h }))
-      };
-      let nextId = 1000;
-      const pause = () => new Promise((r) => setTimeout(r, 150));
-      return {
-        async list(listName, query) {
-          await pause();
-          const m = /TourID eq (\d+)/.exec(query.$filter || '');
-          return data[listName].filter((r) => !m || r.TourID === Number(m[1])).map((r) => ({ ...r }));
-        },
-        async create(listName, fields) {
-          await pause();
-          const row = { ...fields, Id: nextId++ };
-          data[listName].push(row);
-          return { ...row };
-        },
-        async update(listName, id, fields) {
-          await pause();
-          Object.assign(data[listName].find((r) => r.Id === id), fields);
-          return null;
-        },
-        async remove(listName, id) {
-          await pause();
-          data[listName] = data[listName].filter((r) => r.Id !== id);
-          return null;
-        },
-        async upload(file) { await pause(); return URL.createObjectURL(file); }
-      };
-    }
+    const store = App.store;
 
     // ── State ────────────────────────────────────────────────────────────────
-    let store;
     let tours = [];
-    let tour = null;          // selected VirtualTours row
-    let scenes = [];          // TourScenes rows of the tour
-    let hotspots = [];        // SceneHotspots rows of the tour
-    let scene = null;         // selected scene row
-    let draft = null;         // hotspot being edited: { Id|null, Title, InfoText, HotspotPitch, HotspotYaw }
+    let tour = null;          // selected tour
+    let scenes = [];          // scenes of the tour
+    let hotspots = [];        // hotspots of the tour
+    let photoUrls = new Map();// photo_path → signed URL
+    let scene = null;         // selected scene
+    let draft = null;         // hotspot being edited: { id|null, title, info_text, pitch, yaw }
     let placing = null;       // null | 'new' | 'move'
     let viewer = null, loaded = false;
     let shownIds = [];        // Pannellum hotspot ids currently rendered
@@ -330,14 +216,6 @@
     const round1 = (n) => Math.round(n * 10) / 10;
     const num = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v)) ? 0 : Number(v));
     const announce = (msg) => { $('announcer').textContent = msg; };
-
-    function resolvePhotoUrl(raw) {
-      if (!raw) return '';
-      raw = raw.trim();
-      if (raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
-      if (!raw.includes('/')) return `${CFG.siteUrl}/${CFG.photosLibrary}/${encodeURIComponent(raw)}`;
-      return new URL(raw, CFG.siteUrl).href;
-    }
 
     function showStatus(message, isError = false) {
       const el = $('status');
@@ -358,14 +236,6 @@
       announce(message);
     }
 
-    function describeError(err) {
-      if (err.status === 401 || err.status === 403) {
-        return 'SharePoint refused the change. You need edit access to the Virtual Experience site, and must be signed in to your UMass Boston Microsoft 365 account in this browser.';
-      }
-      if (err.status === 404) return `${err.message} Check that the list or library exists (see README).`;
-      return err.message || String(err);
-    }
-
     // Runs a save, blocking double submits and reporting failures without losing the form.
     async function saving(label, fn) {
       if (busy) return false;
@@ -376,7 +246,7 @@
         return true;
       } catch (err) {
         console.error(err);
-        toast(describeError(err), true);
+        toast(App.describeError(err), true);
         return false;
       } finally {
         busy = false;
@@ -389,100 +259,103 @@
     function renderTourSelect(selectedId) {
       const sel = $('tour-select');
       sel.replaceChildren(new Option('Choose a tour…', ''), new Option('+ New tour', NEW_TOUR));
-      for (const t of tours) {
-        sel.add(new Option(`${t.Title || `Tour ${t.Id}`}${t.IsPublished ? '' : ' (draft)'}`, t.Id));
-      }
-      sel.value = selectedId ? String(selectedId) : '';
+      for (const t of tours) sel.add(new Option(t.title, t.id));
+      sel.value = selectedId || '';
+    }
+
+    // The tour form creates a tour when none is selected, and edits the selected one otherwise.
+    function showTourForm(t) {
+      $('tour-title').value = t ? t.title : '';
+      $('tour-desc').value = t ? t.description : '';
+      $('tour-submit').textContent = t ? 'Save details' : 'Create tour';
+      $('tour-delete').hidden = !t;
+      $('tour-form').hidden = false;
     }
 
     async function selectTour(id) {
-      tour = tours.find((t) => t.Id === id) || null;
+      tour = tours.find((t) => t.id === id) || null;
       scene = null;
       closeHotspotForm();
       $('tour-form').hidden = true;
       $('scenes-card').hidden = !tour;
-      $('published-row').hidden = !tour;
+      $('scene-actions').hidden = true;
       $('hotspots-card').hidden = true;
       $('preview-link').hidden = !tour;
       destroyViewer();
 
       const url = new URL(location.href);
-      if (tour) url.searchParams.set('tourId', tour.Id); else url.searchParams.delete('tourId');
+      url.searchParams.delete('new');
+      if (tour) url.searchParams.set('tour', tour.id); else url.searchParams.delete('tour');
       history.replaceState(null, '', url);
 
       if (!tour) { showStatus('Choose a tour, or create a new one, to start editing.'); return; }
 
-      $('published').checked = !!tour.IsPublished;
-      const preview = new URL('viewer.html', location.href);
-      preview.search = '';
-      preview.searchParams.set('tourId', tour.Id);
-      if (params.has('demo')) preview.searchParams.set('demo', '');
-      $('preview-link').href = preview.href;
+      showTourForm(tour);
+      $('preview-link').href = App.link('viewer.html', { tour: tour.id });
 
       showStatus('Loading scenes…');
       try {
-        [scenes, hotspots] = await Promise.all([
-          store.list(CFG.scenesListName, {
-            $select: 'Id,Title,PhotoUrl,SortOrder,TourID',
-            $filter: `TourID eq ${tour.Id}`,
-            $orderby: 'SortOrder,Id',
-            $top: '500'
-          }),
-          store.list(CFG.hotspotsListName, {
-            $select: 'Id,Title,InfoText,SceneID,TourID,HotspotPitch,HotspotYaw',
-            $filter: `TourID eq ${tour.Id}`,
-            $top: '2000'
-          })
-        ]);
+        [scenes, hotspots] = await Promise.all([store.listScenes(tour.id), store.listHotspots(tour.id)]);
+        photoUrls = await store.photoUrls(scenes.map((s) => s.photo_path));
       } catch (err) {
         console.error(err);
-        showStatus(`Could not load this tour. ${describeError(err)}`, true);
+        showStatus(`Could not load this tour. ${App.describeError(err)}`, true);
         return;
       }
       renderScenes();
-      if (scenes.length) selectScene(scenes[0].Id);
+      if (scenes.length) selectScene(scenes[0].id);
       else showStatus('This tour has no scenes yet. Upload a 360° photo in the Scenes panel.');
     }
 
+    function startNewTour() {
+      selectTour(null);
+      $('tour-select').value = NEW_TOUR;
+      showTourForm(null);
+      $('tour-title').focus();
+      showStatus('Name your new tour in the panel on the right.');
+    }
+
     $('tour-select').addEventListener('change', (e) => {
-      if (e.target.value === NEW_TOUR) {
-        selectTour(null);
-        $('tour-form').hidden = false;
-        $('tour-title').focus();
-        showStatus('Name your new tour in the panel on the right.');
-      } else {
-        selectTour(Number(e.target.value) || null);
-      }
+      if (e.target.value === NEW_TOUR) startNewTour();
+      else selectTour(e.target.value || null);
     });
 
     $('tour-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const fields = {
-        Title: $('tour-title').value.trim(),
-        Department: $('tour-dept').value,
-        Description0: $('tour-desc').value.trim(),
-        IsPublished: false
-      };
-      if (!fields.Title) return;
+      const fields = { title: $('tour-title').value.trim(), description: $('tour-desc').value.trim() };
+      if (!fields.title) return;
+
+      if (tour) {
+        let saved;
+        const ok = await saving('Saving tour', async () => { saved = await store.updateTour(tour.id, fields); });
+        if (!ok) return;
+        Object.assign(tour, saved);
+        renderTourSelect(tour.id);
+        toast('Tour details saved.');
+        return;
+      }
+
       let created;
-      const ok = await saving('Creating tour', async () => { created = await store.create(CFG.toursListName, fields); });
+      const ok = await saving('Creating tour', async () => { created = await store.createTour(fields); });
       if (!ok) return;
-      tours.push({ ...fields, ...created });
-      e.target.reset();
-      renderTourSelect(created.Id);
-      await selectTour(created.Id);
-      toast(`Created "${fields.Title}". Upload its first 360° photo.`);
+      tours.unshift(created);
+      renderTourSelect(created.id);
+      await selectTour(created.id);
+      toast(`Created "${created.title}". Upload its first 360° photo.`);
       $('scene-title').focus();
     });
 
-    $('published').addEventListener('change', async (e) => {
-      const value = e.target.checked;
-      const ok = await saving(value ? 'Publishing' : 'Unpublishing', () =>
-        store.update(CFG.toursListName, tour.Id, { IsPublished: value }));
-      if (!ok) { e.target.checked = !value; return; }
-      tour.IsPublished = value;
-      renderTourSelect(tour.Id);
-      toast(value ? 'Tour published. It now appears in the gallery.' : 'Tour is now a draft.');
+    $('tour-delete').addEventListener('click', async () => {
+      if (!tour) return;
+      const n = scenes.length;
+      if (!confirm(`Delete the tour "${tour.title}"${n ? ` and its ${n} ${n === 1 ? 'photo' : 'photos'}` : ''}? This cannot be undone.`)) return;
+      const id = tour.id, title = tour.title;
+      const ok = await saving('Deleting tour', () => store.deleteTour(id));
+      if (!ok) return;
+      tours = tours.filter((t) => t.id !== id);
+      renderTourSelect(null);
+      await selectTour(null);
+      toast(`Deleted "${title}".`);
     });
 
     // ── Scenes ───────────────────────────────────────────────────────────────
@@ -494,31 +367,64 @@
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'btn';
-        b.setAttribute('aria-current', String(scene?.Id === s.Id));
-        const count = hotspots.filter((h) => h.SceneID === s.Id).length;
-        b.textContent = `${i + 1}. ${s.Title || `Scene ${i + 1}`} (${count} ${count === 1 ? 'hotspot' : 'hotspots'})`;
-        b.addEventListener('click', () => selectScene(s.Id));
+        b.setAttribute('aria-current', String(scene?.id === s.id));
+        const count = hotspots.filter((h) => h.scene_id === s.id).length;
+        b.textContent = `${i + 1}. ${s.title} (${count} ${count === 1 ? 'hotspot' : 'hotspots'})`;
+        b.addEventListener('click', () => selectScene(s.id));
         li.appendChild(b);
         list.appendChild(li);
       });
       $('no-scenes').hidden = scenes.length > 0;
+      $('scene-actions').hidden = !scene;
     }
 
     function selectScene(id) {
-      scene = scenes.find((s) => s.Id === id) || null;
+      scene = scenes.find((s) => s.id === id) || null;
       closeHotspotForm();
       renderScenes();
       $('hotspots-card').hidden = !scene;
       if (!scene) return;
       renderHotspotList();
-      loadPanorama(resolvePhotoUrl(scene.PhotoUrl), scene.Title);
+      loadPanorama(photoUrls.get(scene.photo_path) || '', scene.title);
+    }
+
+    $('scene-delete').addEventListener('click', async () => {
+      if (!scene || !confirm(`Delete the scene "${scene.title}", its photo and its hotspots? This cannot be undone.`)) return;
+      const doomed = scene;
+      const ok = await saving('Deleting scene', () => store.deleteScene(doomed));
+      if (!ok) return;
+      scenes = scenes.filter((s) => s.id !== doomed.id);
+      hotspots = hotspots.filter((h) => h.scene_id !== doomed.id);
+      scene = null;
+      destroyViewer();
+      renderScenes();
+      $('hotspots-card').hidden = true;
+      if (scenes.length) selectScene(scenes[0].id);
+      else showStatus('This tour has no scenes yet. Upload a 360° photo in the Scenes panel.');
+      toast(`Deleted "${doomed.title}".`);
+    });
+
+    // A small JPEG preview for the "My tours" page, so it never downloads full 360° photos.
+    function makeThumbnail(img) {
+      try {
+        const w = 640, h = 320;
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        return new Promise((resolve) => c.toBlob((b) => resolve(b), 'image/jpeg', 0.8));
+      } catch (err) {
+        console.warn('Could not make a preview', err);
+        return Promise.resolve(null);
+      }
     }
 
     let previewUrl = null;
+    let previewImage = null;
     $('scene-file').addEventListener('change', (e) => {
       const file = e.target.files[0];
       const note = $('scene-file-note');
       note.hidden = true;
+      previewImage = null;
       if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
       if (!file) return;
       if (!$('scene-title').value.trim()) $('scene-title').value = file.name.replace(/\.[^.]+$/, '');
@@ -533,10 +439,12 @@
 
       const img = new Image();
       img.onload = () => {
+        previewImage = img;
         const ratio = img.naturalWidth / img.naturalHeight;
         const notes = [`${img.naturalWidth} × ${img.naturalHeight} px, ${(file.size / 1048576).toFixed(1)} MB.`];
         if (Math.abs(ratio - 2) > 0.05) notes.push('This does not look like a full 360° photo (it should be twice as wide as it is tall), so it may appear stretched.');
         if (img.naturalWidth > 8192) notes.push('Photos wider than 8192 px may not open on phones and older laptops.');
+        if (file.size > 50 * 1048576) notes.push('This file is over the 50 MB upload limit; export a smaller JPG first.');
         note.textContent = notes.join(' ');
         note.hidden = false;
       };
@@ -548,19 +456,21 @@
       const file = $('scene-file').files[0];
       const title = $('scene-title').value.trim();
       if (!file || !title) return;
-      const sortOrder = scenes.reduce((max, s) => Math.max(max, num(s.SortOrder)), 0) + 1;
+      const sort_order = scenes.reduce((max, s) => Math.max(max, num(s.sort_order)), 0) + 1;
       let created;
       const ok = await saving('Uploading photo', async () => {
-        const photoUrl = await store.upload(file);
-        toast('Saving scene…');
-        const fields = { Title: title, TourID: tour.Id, PhotoUrl: photoUrl, SortOrder: sortOrder };
-        created = { ...fields, ...(await store.create(CFG.scenesListName, fields)) };
+        const thumb = previewImage ? await makeThumbnail(previewImage) : null;
+        created = await store.createScene(tour.id, { title, sort_order, file, thumb });
       });
       if (!ok) return;
       scenes.push(created);
+      // Keep showing the local copy: no need to download the photo we just uploaded.
+      photoUrls.set(created.photo_path, previewUrl || (await store.photoUrls([created.photo_path])).get(created.photo_path));
+      previewUrl = null;
+      previewImage = null;
       e.target.reset();
       $('scene-file-note').hidden = true;
-      selectScene(created.Id);
+      selectScene(created.id);
       toast(`Scene "${title}" saved. Click "Add hotspot" to mark a spot in the photo.`);
     });
 
@@ -613,18 +523,18 @@
       shownIds = [];
       if (!scene) return;
 
-      const rows = hotspots.filter((h) => h.SceneID === scene.Id && h.Id !== draft?.Id);
-      if (draft && draft.HotspotPitch !== null) rows.push(draft);
+      const rows = hotspots.filter((h) => h.scene_id === scene.id && h.id !== draft?.id);
+      if (draft && draft.pitch !== null) rows.push(draft);
       for (const h of rows) {
-        const id = h === draft ? 'draft' : `h${h.Id}`;
+        const id = h === draft ? 'draft' : `h${h.id}`;
         viewer.addHotSpot({
           id,
-          pitch: num(h.HotspotPitch),
-          yaw: num(h.HotspotYaw),
+          pitch: num(h.pitch),
+          yaw: num(h.yaw),
           type: 'info',
           createTooltipFunc: hotspotTooltip,
           createTooltipArgs: {
-            title: h.Title || 'New hotspot',
+            title: h.title || 'New hotspot',
             selected: h === draft,
             open: () => { if (h !== draft) openHotspotForm(h); }
           },
@@ -650,11 +560,11 @@
 
     function placeAt(pitch, yaw) {
       if (placing === 'new') {
-        draft = { Id: null, Title: '', InfoText: '', HotspotPitch: round1(pitch), HotspotYaw: round1(yaw) };
+        draft = { id: null, title: '', info_text: '', pitch: round1(pitch), yaw: round1(yaw) };
         showHotspotForm();
       } else {
-        draft.HotspotPitch = round1(pitch);
-        draft.HotspotYaw = round1(yaw);
+        draft.pitch = round1(pitch);
+        draft.yaw = round1(yaw);
         updatePosText();
       }
       setPlacing(null);
@@ -691,14 +601,14 @@
     function renderHotspotList() {
       const list = $('hotspot-list');
       list.replaceChildren();
-      const rows = scene ? hotspots.filter((h) => h.SceneID === scene.Id) : [];
+      const rows = scene ? hotspots.filter((h) => h.scene_id === scene.id) : [];
       for (const h of rows) {
         const li = document.createElement('li');
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'btn';
-        b.setAttribute('aria-current', String(draft?.Id === h.Id));
-        b.textContent = `ⓘ ${h.Title || 'Untitled'}`;
+        b.setAttribute('aria-current', String(draft?.id === h.id));
+        b.textContent = `ⓘ ${h.title || 'Untitled'}`;
         b.addEventListener('click', () => openHotspotForm(h));
         li.appendChild(b);
         list.appendChild(li);
@@ -707,13 +617,13 @@
     }
 
     function updatePosText() {
-      $('hs-pos').textContent = `Position: pitch ${draft.HotspotPitch}°, yaw ${draft.HotspotYaw}°`;
+      $('hs-pos').textContent = `Position: pitch ${draft.pitch}°, yaw ${draft.yaw}°`;
     }
 
     function showHotspotForm() {
-      $('hs-title').value = draft.Title || '';
-      $('hs-text').value = draft.InfoText || '';
-      $('hs-delete').hidden = draft.Id === null;
+      $('hs-title').value = draft.title || '';
+      $('hs-text').value = draft.info_text || '';
+      $('hs-delete').hidden = draft.id === null;
       updatePosText();
       $('hs-form').hidden = false;
       renderHotspotList();
@@ -724,7 +634,7 @@
       draft = { ...h };
       showHotspotForm();
       renderHotspots();
-      if (viewer && loaded) viewer.lookAt(num(h.HotspotPitch), num(h.HotspotYaw), undefined, 600);
+      if (viewer && loaded) viewer.lookAt(num(h.pitch), num(h.yaw), undefined, 600);
       $('hs-title').focus();
     }
 
@@ -747,34 +657,33 @@
     $('hs-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const fields = {
-        Title: $('hs-title').value.trim(),
-        InfoText: $('hs-text').value.trim(),
-        HotspotPitch: draft.HotspotPitch,
-        HotspotYaw: draft.HotspotYaw
+        title: $('hs-title').value.trim(),
+        info_text: $('hs-text').value.trim(),
+        pitch: draft.pitch,
+        yaw: draft.yaw
       };
-      if (!fields.Title) return;
+      if (!fields.title) return;
       const editing = draft;
       const ok = await saving('Saving hotspot', async () => {
-        if (editing.Id === null) {
-          const all = { ...fields, TourID: tour.Id, SceneID: scene.Id };
-          hotspots.push({ ...all, ...(await store.create(CFG.hotspotsListName, all)) });
+        if (editing.id === null) {
+          hotspots.push(await store.createHotspot({ ...fields, tour_id: tour.id, scene_id: scene.id }));
         } else {
-          await store.update(CFG.hotspotsListName, editing.Id, fields);
-          Object.assign(hotspots.find((h) => h.Id === editing.Id), fields);
+          const saved = await store.updateHotspot(editing.id, fields);
+          Object.assign(hotspots.find((h) => h.id === editing.id), saved);
         }
       });
       if (!ok) return;
       closeHotspotForm();
       renderScenes();
-      toast(`Saved "${fields.Title}".`);
+      toast(`Saved "${fields.title}".`);
     });
 
     $('hs-delete').addEventListener('click', async () => {
-      if (!draft || draft.Id === null || !confirm(`Delete the hotspot "${draft.Title}"?`)) return;
-      const id = draft.Id;
-      const ok = await saving('Deleting hotspot', () => store.remove(CFG.hotspotsListName, id));
+      if (!draft || draft.id === null || !confirm(`Delete the hotspot "${draft.title}"?`)) return;
+      const id = draft.id;
+      const ok = await saving('Deleting hotspot', () => store.deleteHotspot(id));
       if (!ok) return;
-      hotspots = hotspots.filter((h) => h.Id !== id);
+      hotspots = hotspots.filter((h) => h.id !== id);
       closeHotspotForm();
       renderScenes();
       toast('Hotspot deleted.');
@@ -782,81 +691,24 @@
 
     // ── Startup ──────────────────────────────────────────────────────────────
     async function main() {
-      if (DEMO) $('demo-badge').hidden = false;
-      store = DEMO ? demoStore() : spStore;
-      for (const d of DEPARTMENTS) $('tour-dept').add(new Option(d, d));
-      $('back-link').href = params.has('demo') ? 'gallery.html?demo' : 'gallery.html';
+      const user = await App.requireUser();
+      App.mountAccount($('account'), user);
+      $('back-link').href = App.link('index.html');
 
       try {
-        tours = await store.list(CFG.toursListName, {
-          $select: 'Id,Title,Description0,Department,IsPublished',
-          $orderby: 'Title',
-          $top: '500'
-        });
+        tours = await store.listTours();
       } catch (err) {
         console.error(err);
-        showStatus(err.status === 401 || err.status === 403
-          ? 'You don’t have access to the tours. Make sure you are signed in to your UMass Boston Microsoft 365 account in this browser.'
-          : `Could not load tours. ${err.message}`, true);
+        showStatus(`Could not load your tours. ${App.describeError(err)}`, true);
         return;
       }
 
-      const wanted = Number(params.get('tourId'));
-      const initial = tours.some((t) => t.Id === wanted) ? wanted : null;
+      const wanted = App.params.get('tour');
+      const initial = tours.some((t) => t.id === wanted) ? wanted : null;
       renderTourSelect(initial);
-      await selectTour(initial);
+      if (!initial && App.params.has('new')) startNewTour();
+      else await selectTour(initial);
     }
-
-    // ── Demo data (only used off-SharePoint or with ?demo) ───────────────────
-    // Keep in sync with DEMO_DATA in viewer.html.
-    function demoPanorama(label, hue, width = 2048) {
-      const w = width, h = width / 2;
-      const c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      const g = c.getContext('2d');
-      const sky = g.createLinearGradient(0, 0, 0, h / 2);
-      sky.addColorStop(0, `hsl(${hue} 60% 22%)`);
-      sky.addColorStop(1, `hsl(${hue} 55% 68%)`);
-      g.fillStyle = sky; g.fillRect(0, 0, w, h / 2);
-      const ground = g.createLinearGradient(0, h / 2, 0, h);
-      ground.addColorStop(0, `hsl(${hue + 40} 25% 34%)`);
-      ground.addColorStop(1, `hsl(${hue + 40} 20% 10%)`);
-      g.fillStyle = ground; g.fillRect(0, h / 2, w, h / 2);
-      g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = w / 1024;
-      g.fillStyle = '#fff'; g.textAlign = 'center';
-      g.font = `600 ${w / 72}px system-ui, sans-serif`;
-      for (let yaw = -180; yaw < 180; yaw += 30) {
-        const x = ((yaw + 180) / 360) * w;
-        g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
-        g.fillText(`${yaw}°`, x + (yaw === -180 ? w / 64 : 0), h * 0.55);
-      }
-      g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
-      g.font = `700 ${w / 32}px system-ui, sans-serif`;
-      g.fillText(label, w / 2, h * 0.43);
-      g.font = `${w / 85}px system-ui, sans-serif`;
-      g.fillText('Demo panorama — replace with a real 360° photo', w / 2, h * 0.47);
-      return c.toDataURL('image/jpeg', 0.85);
-    }
-
-    const DEMO_DATA = {
-      tours: [
-        { Id: 1, Title: 'Campus Center & HarborWalk', Description0: 'From the Campus Center atrium out to the HarborWalk overlooking Dorchester Bay.', Department: 'Environmental Science', IsPublished: true },
-        { Id: 2, Title: 'Healey Library Walkthrough', Description0: 'A short walk from the library entrance into the reading room.', Department: 'History', IsPublished: true },
-        { Id: 3, Title: 'Nursing Simulation Lab', Description0: 'Unpublished draft — hidden from the gallery.', Department: 'Nursing', IsPublished: false }
-      ],
-      scenes: [
-        { Id: 11, TourID: 1, SortOrder: 1, hue: 215, Title: 'Campus Center Atrium' },
-        { Id: 12, TourID: 1, SortOrder: 2, hue: 190, Title: 'Campus Center Terrace' },
-        { Id: 13, TourID: 1, SortOrder: 3, hue: 30, Title: 'HarborWalk Overlook' },
-        { Id: 21, TourID: 2, SortOrder: 1, hue: 280, Title: 'Healey Library Entrance' },
-        { Id: 22, TourID: 2, SortOrder: 2, hue: 320, Title: 'Reading Room' },
-        { Id: 31, TourID: 3, SortOrder: 1, hue: 150, Title: 'Simulation Lab' }
-      ],
-      hotspots: [
-        { Id: 101, TourID: 1, SceneID: 11, Title: 'Main staircase', InfoText: 'The staircase connects all four floors of the Campus Center.', HotspotPitch: 5, HotspotYaw: -90 },
-        { Id: 102, TourID: 1, SceneID: 13, Title: 'Dorchester Bay', InfoText: 'The HarborWalk runs along the edge of Dorchester Bay, part of Boston Harbor.', HotspotPitch: 0, HotspotYaw: 0 }
-      ]
-    };
 
     main();
   </script>

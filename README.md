@@ -1,57 +1,69 @@
 # Technovator 360 Viewer
 
-Static pages for the UMass Boston Virtual Experience Platform (VEP). They run inside the
-SharePoint site `https://umassboston.sharepoint.com/sites/virtual-experience` and read and
-write its lists through the SharePoint REST API, using the visitor's own Microsoft 365 sign-in.
+Upload 360° photos, view them in [Pannellum](https://pannellum.org/), and pin information
+hotspots to spots in each photo. You need an account to use it, and every tour is private
+to the account that made it: there is no public gallery.
+
+It is a static site (plain HTML and JavaScript, no build step) backed by
+[Supabase](https://supabase.com/) for sign-in, the database and photo storage. It uses the
+**same Supabase project as the Technovator AR/VR Model Viewer**, so one account signs in to both.
 
 | Page | What it does |
 | --- | --- |
-| `index.html` | Sends visitors to the gallery (for hosts that open `index.html` at the site root). |
-| `gallery.html` | Lists published tours, with search and a department filter. |
-| `viewer.html?tourId=N` | Shows a tour in [Pannellum](https://pannellum.org/): scene links, info hotspots, map, descriptions. |
-| `editor.html?tourId=N` | Creates tours, uploads 360° photos as scenes, and places info hotspots by clicking the photo. |
+| `login.html` | Sign in, create an account, reset a forgotten password. |
+| `index.html` | **My tours**: the signed-in user's own tours. |
+| `editor.html?tour=…` | Create, rename and delete tours, upload 360° photos as scenes, and place info hotspots by clicking the photo. |
+| `viewer.html?tour=…` | Shows a tour: scenes, info hotspots, scene links, and a map when scenes have locations. |
+| `gallery.html` | Old address; forwards to My tours. |
 
-## Deploying
+Shared code lives in `app.js` (sign-in check, data access, demo data). Supabase settings are
+in `config.js`.
 
-Upload the three `.html` files to the `VEPAssets` document library, next to each other.
-The gallery links to `VEPAssets/viewer.html` and `VEPAssets/editor.html` (see `CFG` at the top of
-each page's script if these paths change).
+## One-time Supabase setup
 
-Viewing needs read access to the site. Using the editor needs **Contribute** (edit) access to the
-lists below and to the `360Photos` library.
+Do these in the model viewer's Supabase project (dashboard → that project).
 
-## SharePoint lists
+1. **Create the tables and storage rules.** Open **SQL Editor → New query**, paste all of
+   [`supabase/migrations/20261207000000_private_tours.sql`](supabase/migrations/20261207000000_private_tours.sql),
+   and click **Run**. It creates the `tours`, `scenes`, `scene_links` and `hotspots` tables,
+   a private `tour-photos` storage bucket, and the security rules. It doesn't touch the model
+   viewer's `models` bucket or anything else that is already there. Run it once; running it
+   again fails because the tables already exist.
+2. **Allow the sign-in emails to come back to this site.** Open **Authentication → URL
+   Configuration** and under **Redirect URLs** add:
+   - `https://technovator-360-viewer.vercel.app/**`
+   - `http://localhost:8000/**` (only if you test locally)
 
-Existing lists used by the viewer and gallery: `VirtualTours`, `TourScenes`, `SceneConnections`,
-and the `360Photos` document library.
+   Leave **Site URL** as it is (the model viewer). Without this step, the confirm-account and
+   reset-password links in emails open the model viewer instead of this site.
 
-The editor adds one list, which you create once in the site (**New → List**, name `SceneHotspots`):
+`config.js` already holds the project URL and its publishable (anon) key. Those are meant to be
+public; the security rules decide what each user can see. Never put the `service_role` key in
+this repository.
 
-| Column | Type | Notes |
-| --- | --- | --- |
-| `Title` | Single line of text (built in) | Hotspot name, shown on hover. |
-| `InfoText` | Multiple lines of text, **plain text** | The information shown when the hotspot is opened. |
-| `TourID` | Number | Id of the `VirtualTours` item. |
-| `SceneID` | Number | Id of the `TourScenes` item. |
-| `HotspotPitch` | Number, 1 decimal place | Up/down angle, set by the editor. |
-| `HotspotYaw` | Number, 1 decimal place | Left/right angle, set by the editor. |
+## How privacy is enforced
 
-Use exactly these internal names. If you create a column with a different display name first,
-SharePoint keeps the first name as the internal one. The viewer treats a missing `SceneHotspots`
-list as "no info hotspots", so tours keep working before the list exists.
-
-Photos uploaded by the editor go into `360Photos` with a timestamp prefix, and the new scene's
-`PhotoUrl` is set to the file's server-relative URL. The editor assumes the library's URL name is
-`360Photos`; change `photosLibrary` in `editor.html` if yours differs.
+- Every row has an `owner_id` that defaults to the signed-in user. Row-level security lets a
+  user read, add, change and delete only rows where `owner_id` is their own id. Signed-out
+  visitors can't read the tables at all.
+- Scenes, hotspots and links reference their tour together with its owner, so nothing can be
+  attached to someone else's tour.
+- Photos are stored as `<user id>/<tour id>/<file>` in the **private** `tour-photos` bucket.
+  Storage rules only let a user touch files in their own folder, and the pages show photos
+  through signed URLs that expire after 4 hours.
+- Deleting a tour or scene deletes its rows and its photos. Deleting a Supabase user removes
+  their tours, scenes and hotspots; their photo files stay in storage until removed in the
+  dashboard.
 
 ## Photos
 
-Use equirectangular JPG or PNG photos, twice as wide as they are tall (the normal export from 360°
-cameras). Photos wider than 8192 px may not open on phones and older laptops.
+Use equirectangular JPG or PNG photos, twice as wide as they are tall (the normal export from
+360° cameras), up to 50 MB. Photos wider than 8192 px may not open on phones and older
+laptops. The editor also saves a small preview of each photo for the My tours page.
 
-## Trying it without SharePoint
+## Trying it without Supabase
 
-Opened anywhere other than the SharePoint site, or with `?demo` in the address, the pages use
-built-in sample data. In the editor, demo changes (including uploaded photos) are kept only until
-the page is reloaded. For example, run `python3 -m http.server` in this folder and open
-`http://localhost:8000/editor.html`.
+Add `?demo` to any page (for example `index.html?demo`) to use built-in sample data without
+signing in. Demo changes, including uploaded photos, are kept only until the page is reloaded.
+To run it locally, start `python3 -m http.server 8000` in this folder and open
+`http://localhost:8000/`.
