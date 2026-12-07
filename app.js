@@ -111,6 +111,24 @@ window.App = (() => {
   // ── Supabase store ───────────────────────────────────────────────────────
   function supabaseStore() {
     const files = () => sb.storage.from(BUCKET);
+    async function uploadPhoto(tourId, file, thumb) {
+      const { data: { user } } = await sb.auth.getUser();
+      if (!user) throw new StoreError('You are signed out.', { status: 401 });
+      const stamp = Date.now();
+      const safe = file.name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+/, '') || 'photo.jpg';
+      const photo_path = `${user.id}/${tourId}/${stamp}-${safe}`;
+      const thumb_path = thumb ? `${user.id}/${tourId}/${stamp}-thumb.jpg` : null;
+      check(await files().upload(photo_path, file, { contentType: file.type || 'image/jpeg', upsert: false }), 'upload the photo');
+      if (thumb) {
+        try {
+          check(await files().upload(thumb_path, thumb, { contentType: 'image/jpeg', upsert: false }), 'upload the preview');
+        } catch (err) {
+          await removeFiles([photo_path]);
+          throw err;
+        }
+      }
+      return { photo_path, thumb_path };
+    }
     const removeFiles = async (paths) => {
       paths = paths.filter(Boolean);
       if (!paths.length) return;
@@ -150,22 +168,26 @@ window.App = (() => {
       },
       // Uploads the photo (and its preview, if any) under <user id>/<tour id>/, then saves the scene.
       async createScene(tourId, { title, sort_order, file, thumb }) {
-        const { data: { user } } = await sb.auth.getUser();
-        if (!user) throw new StoreError('You are signed out.', { status: 401 });
-        const stamp = Date.now();
-        const safe = file.name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+/, '') || 'photo.jpg';
-        const photo_path = `${user.id}/${tourId}/${stamp}-${safe}`;
-        const thumb_path = thumb ? `${user.id}/${tourId}/${stamp}-thumb.jpg` : null;
-
-        check(await files().upload(photo_path, file, { contentType: file.type || 'image/jpeg', upsert: false }), 'upload the photo');
+        const paths = await uploadPhoto(tourId, file, thumb);
         try {
-          if (thumb) check(await files().upload(thumb_path, thumb, { contentType: 'image/jpeg', upsert: false }), 'upload the preview');
-          return check(await sb.from('scenes').insert({ tour_id: tourId, title, sort_order, photo_path, thumb_path })
+          return check(await sb.from('scenes').insert({ tour_id: tourId, title, sort_order, ...paths })
             .select(SCENE_COLS).single(), 'save the scene');
         } catch (err) {
-          await removeFiles([photo_path, thumb_path]);
+          await removeFiles([paths.photo_path, paths.thumb_path]);
           throw err;
         }
+      },
+      async replaceScenePhoto(scene, { file, thumb }) {
+        const paths = await uploadPhoto(scene.tour_id, file, thumb);
+        let saved;
+        try {
+          saved = check(await sb.from('scenes').update(paths).eq('id', scene.id).select(SCENE_COLS).single(), 'save the scene');
+        } catch (err) {
+          await removeFiles([paths.photo_path, paths.thumb_path]);
+          throw err;
+        }
+        await removeFiles([scene.photo_path, scene.thumb_path]);
+        return saved;
       },
       async updateScene(id, fields) {
         return check(await sb.from('scenes').update(fields).eq('id', id).select(SCENE_COLS).single(), 'save the scene');
@@ -258,6 +280,12 @@ window.App = (() => {
         data.scenes.push(row);
         return copy(row);
       },
+      async replaceScenePhoto(scene, { file, thumb }) {
+        await pause();
+        const row = data.scenes.find((s) => s.id === scene.id);
+        Object.assign(row, { photo_path: URL.createObjectURL(file), thumb_path: thumb ? URL.createObjectURL(thumb) : null });
+        return copy(row);
+      },
       async updateScene(id, fields) {
         await pause();
         const row = data.scenes.find((s) => s.id === id);
@@ -344,73 +372,90 @@ window.App = (() => {
   }
 
   const toJpeg = (canvas, quality) => new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not draw the sample photo.'))), 'image/jpeg', quality));
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not draw the example photo.'))), 'image/jpeg', quality));
 
-  // Copies the sample tours (the same ones ?demo shows) into the signed-in account, uploading
-  // a drawn placeholder panorama for each scene. Returns the new tours.
-  async function addSampleTours(onProgress = () => {}) {
-    const created = [];
-    for (const t of DEMO_DATA.tours) {
-      onProgress(`Creating "${t.title}"…`);
-      const tour = await store.createTour({ title: t.title, description: t.description });
-      created.push(tour);
-      const ids = new Map();
-      const scenes = DEMO_DATA.scenes.filter((s) => s.tour_id === t.id).sort((a, b) => a.sort_order - b.sort_order);
-      for (const s of scenes) {
-        onProgress(`Uploading the photo for "${s.title}"…`);
-        const hue = Number(/^demo:(\d+):/.exec(s.photo_path)[1]);
-        const name = `${s.title.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase()}.jpg`;
-        const file = new File([await toJpeg(demoCanvas(s.title, hue, 4096), 0.85)], name, { type: 'image/jpeg' });
-        const thumb = await toJpeg(demoCanvas(s.title, hue, 640), 0.8);
-        const row = await store.createScene(tour.id, { title: s.title, sort_order: s.sort_order, file, thumb });
-        const extra = { description: s.description, latitude: s.latitude, longitude: s.longitude };
-        if (s.description || s.latitude !== null) await store.updateScene(row.id, extra);
-        ids.set(s.id, row.id);
-      }
-      for (const l of DEMO_DATA.links.filter((x) => x.tour_id === t.id)) {
-        await store.createLink({ tour_id: tour.id, from_scene_id: ids.get(l.from_scene_id), to_scene_id: ids.get(l.to_scene_id), label: l.label, pitch: l.pitch, yaw: l.yaw });
-      }
-      for (const h of DEMO_DATA.hotspots.filter((x) => x.tour_id === t.id)) {
-        await store.createHotspot({ tour_id: tour.id, scene_id: ids.get(h.scene_id), title: h.title, info_text: h.info_text, pitch: h.pitch, yaw: h.yaw });
-      }
-    }
-    return created;
-  }
-
-  const demoScene = (id, tour_id, sort_order, hue, title, extra = {}) => ({
-    id, tour_id, sort_order, title, photo_path: `demo:${hue}:${title}`, thumb_path: `demo-thumb:${hue}:${title}`,
-    description: '', latitude: null, longitude: null, audio_url: null, ...extra
+  // ── Example tour ─────────────────────────────────────────────────────────
+  // Every account starts with one example tour of UMass Boston: one scene per building, each
+  // with a drawn placeholder photo to replace with a real 360° photo. Scenes are linked in a
+  // loop so the viewer's "Go to" arrows work, and the first scene has an example hotspot.
+  const EXAMPLE_BUILDINGS = [
+    ['Campus Center', 215],
+    ['Healey Library', 280],
+    ['Wheatley Hall', 30],
+    ['McCormack Hall', 340],
+    ['Quinn Administration Building', 190],
+    ['University Hall', 250],
+    ['Integrated Sciences Complex', 150],
+    ['Clark Athletic Center', 0],
+    ['Residence Halls', 110]
+  ];
+  const EXAMPLE = {
+    title: 'UMass Boston (example)',
+    description: 'An example tour with one scene per campus building. Replace each placeholder photo with a real 360° photo, or delete this tour once you have your own.',
+    scenes: EXAMPLE_BUILDINGS.map(([title, hue], i) => ({
+      title, hue, sort_order: i + 1,
+      description: `Placeholder for ${title}. In the editor, select this scene and use “Replace photo” to upload a real 360° photo.`
+    })),
+    hotspots: [{ scene: 0, title: 'Example hotspot', info_text: 'Hotspots pin a note to a spot in the photo. In the editor, click “Add hotspot”, then click the spot.', pitch: 0, yaw: 0 }]
+  };
+  const exampleLinks = (n) => EXAMPLE.scenes.length < 2 ? [] : EXAMPLE.scenes.flatMap((s, i) => {
+    const next = (i + 1) % n, prev = (i - 1 + n) % n;
+    return [
+      { from: i, to: next, label: `Next: ${EXAMPLE.scenes[next].title}`, pitch: -5, yaw: 30 },
+      { from: i, to: prev, label: `Back: ${EXAMPLE.scenes[prev].title}`, pitch: -5, yaw: -150 }
+    ];
   });
 
-  const DEMO_DATA = {
-    tours: [
-      { id: 'demo-1', title: 'Campus Center & HarborWalk', description: 'From the Campus Center atrium out to the HarborWalk overlooking Dorchester Bay.', updated_at: '2026-12-01T12:00:00Z' },
-      { id: 'demo-2', title: 'Healey Library Walkthrough', description: 'A short walk from the library entrance into the reading room.', updated_at: '2026-11-20T12:00:00Z' },
-      { id: 'demo-3', title: 'Nursing Simulation Lab', description: 'A simulated hospital room used for clinical training.', updated_at: '2026-11-10T12:00:00Z' }
-    ],
-    scenes: [
-      demoScene('demo-11', 'demo-1', 1, 215, 'Campus Center Atrium', { latitude: 42.3133, longitude: -71.0381, description: 'A tall, glass-walled atrium with a wide staircase on the left and seating areas along the windows. Doors to the outdoor terrace are ahead and to the right.' }),
-      demoScene('demo-12', 'demo-1', 2, 190, 'Campus Center Terrace', { latitude: 42.3129, longitude: -71.0372, description: 'An open terrace with benches. The harbor is visible straight ahead; the atrium doors are behind you.' }),
-      demoScene('demo-13', 'demo-1', 3, 30, 'HarborWalk Overlook', { latitude: 42.3122, longitude: -71.0356, description: 'A paved waterfront path with a railing along Dorchester Bay. The skyline of downtown Boston is to the north.' }),
-      demoScene('demo-21', 'demo-2', 1, 280, 'Healey Library Entrance', { latitude: 42.3140, longitude: -71.0375, description: 'The main library entrance with a service desk to the right.' }),
-      demoScene('demo-22', 'demo-2', 2, 320, 'Reading Room', { latitude: 42.3142, longitude: -71.0372 }),
-      demoScene('demo-31', 'demo-3', 1, 150, 'Simulation Lab', { latitude: 42.3150, longitude: -71.0393, description: 'A simulated hospital room with two beds.' })
-    ],
-    links: [
-      { id: 'demo-l1', tour_id: 'demo-1', from_scene_id: 'demo-11', to_scene_id: 'demo-12', label: 'Out to the terrace', pitch: -5, yaw: 60 },
-      { id: 'demo-l2', tour_id: 'demo-1', from_scene_id: 'demo-12', to_scene_id: 'demo-11', label: 'Back inside', pitch: -5, yaw: -120 },
-      { id: 'demo-l3', tour_id: 'demo-1', from_scene_id: 'demo-12', to_scene_id: 'demo-13', label: 'Walk to the HarborWalk', pitch: -5, yaw: 30 },
-      { id: 'demo-l4', tour_id: 'demo-1', from_scene_id: 'demo-13', to_scene_id: 'demo-12', label: 'Back to the terrace', pitch: -5, yaw: 180 },
-      { id: 'demo-l5', tour_id: 'demo-2', from_scene_id: 'demo-21', to_scene_id: 'demo-22', label: 'Into the reading room', pitch: 0, yaw: 0 },
-      { id: 'demo-l6', tour_id: 'demo-2', from_scene_id: 'demo-22', to_scene_id: 'demo-21', label: 'Back to the entrance', pitch: 0, yaw: 180 }
-    ],
-    hotspots: [
-      { id: 'demo-101', tour_id: 'demo-1', scene_id: 'demo-11', title: 'Main staircase', info_text: 'The staircase connects all four floors of the Campus Center.', pitch: 5, yaw: -90 },
-      { id: 'demo-102', tour_id: 'demo-1', scene_id: 'demo-13', title: 'Dorchester Bay', info_text: 'The HarborWalk runs along the edge of Dorchester Bay, part of Boston Harbor.', pitch: 0, yaw: 0 }
-    ]
-  };
+  const EXAMPLE_FLAG = 'tour360_example_added';
+
+  // Creates the example tour the first time an account opens My tours. A flag in the account's
+  // metadata records that it was added, so deleting the example doesn't bring it back.
+  async function ensureExampleTour(user, onProgress = () => {}) {
+    if (DEMO || user.user_metadata?.[EXAMPLE_FLAG]) return false;
+    const tour = await store.createTour({ title: EXAMPLE.title, description: EXAMPLE.description });
+    try {
+      const ids = [];
+      for (const s of EXAMPLE.scenes) {
+        onProgress(`Setting up your example tour: ${s.title} (${s.sort_order} of ${EXAMPLE.scenes.length})…`);
+        const name = `${s.title.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase()}.jpg`;
+        const file = new File([await toJpeg(demoCanvas(s.title, s.hue, 4096), 0.85)], name, { type: 'image/jpeg' });
+        const thumb = await toJpeg(demoCanvas(s.title, s.hue, 640), 0.8);
+        const row = await store.createScene(tour.id, { title: s.title, sort_order: s.sort_order, file, thumb });
+        await store.updateScene(row.id, { description: s.description });
+        ids.push(row.id);
+      }
+      for (const l of exampleLinks(ids.length)) {
+        await store.createLink({ tour_id: tour.id, from_scene_id: ids[l.from], to_scene_id: ids[l.to], label: l.label, pitch: l.pitch, yaw: l.yaw });
+      }
+      for (const h of EXAMPLE.hotspots) {
+        await store.createHotspot({ tour_id: tour.id, scene_id: ids[h.scene], title: h.title, info_text: h.info_text, pitch: h.pitch, yaw: h.yaw });
+      }
+    } catch (err) {
+      // Don't leave half an example behind; it will be tried again next time.
+      await store.deleteTour(tour.id).catch((e) => console.warn('Could not remove the partial example tour', e));
+      throw err;
+    }
+    const { error } = await sb.auth.updateUser({ data: { [EXAMPLE_FLAG]: true } });
+    if (error) console.warn('Could not record that the example tour was added', error);
+    return true;
+  }
+
+  // ?demo shows the same example tour, drawn on the fly instead of uploaded.
+  const DEMO_DATA = (() => {
+    const scenes = EXAMPLE.scenes.map((s, i) => ({
+      id: `demo-s${i}`, tour_id: 'demo-1', sort_order: s.sort_order, title: s.title,
+      photo_path: `demo:${s.hue}:${s.title}`, thumb_path: `demo-thumb:${s.hue}:${s.title}`,
+      description: s.description, latitude: null, longitude: null, audio_url: null
+    }));
+    return {
+      tours: [{ id: 'demo-1', title: EXAMPLE.title, description: EXAMPLE.description, updated_at: '2026-12-07T12:00:00Z' }],
+      scenes,
+      links: exampleLinks(scenes.length).map((l, i) => ({ id: `demo-l${i}`, tour_id: 'demo-1', from_scene_id: scenes[l.from].id, to_scene_id: scenes[l.to].id, label: l.label, pitch: l.pitch, yaw: l.yaw })),
+      hotspots: EXAMPLE.hotspots.map((h, i) => ({ id: `demo-h${i}`, tour_id: 'demo-1', scene_id: scenes[h.scene].id, title: h.title, info_text: h.info_text, pitch: h.pitch, yaw: h.yaw }))
+    };
+  })();
 
   const store = DEMO ? demoStore() : sb ? supabaseStore() : null;
 
-  return { DEMO, CONFIGURED, sb, store, addSampleTours, link, safeNext, requireUser, signOut, mountAccount, describeError, params };
+  return { DEMO, CONFIGURED, sb, store, ensureExampleTour, link, safeNext, requireUser, signOut, mountAccount, describeError, params };
 })();
